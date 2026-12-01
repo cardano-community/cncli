@@ -8,6 +8,16 @@
 - `.github/workflows/ci.yml` parses `toolchain.channel` directly from `rust-toolchain.toml` and verifies the active host compiler, `Cargo.toml` `rust_version`, and `cross` container compiler.
 - Keep `Cargo.lock` unchanged unless intentionally updating dependencies (`--locked` is enforced across CI).
 
+## Supported Release Targets
+
+`.github/workflows/ci.yml` builds, tests, and verifies release archives for:
+
+- `x86_64-unknown-linux-gnu` (`ubuntu22`)
+- `x86_64-unknown-linux-musl` (`ubuntu22`, static)
+- `aarch64-unknown-linux-musl` (`ubuntu24`, static)
+- `aarch64-apple-darwin` (`macos`)
+- `x86_64-pc-windows-msvc` (`windows`, static CRT via `[target.x86_64-pc-windows-msvc]` in `.cargo/config.toml`)
+
 ## Verifying the Active Toolchain
 
 Before building or running checks, confirm that `rustup` resolves the pinned compiler without a `RUSTUP_TOOLCHAIN` environment override and that `Cargo.toml` matches `rust-toolchain.toml`:
@@ -28,12 +38,6 @@ When verifying the `x86_64-unknown-linux-musl` `cross` container compiler, pass 
 (unset RUSTUP_TOOLCHAIN && cross rustc --locked --release --lib --target x86_64-unknown-linux-musl -- -vV)
 ```
 
-## Build & Target Notes
-
-- `.cargo/config.toml` sets `target = "x86_64-unknown-linux-gnu"` by default and enables `+crt-static`.
-  - On `x86_64-unknown-linux-gnu`, `cargo build --locked --release` emits the binary at `target/x86_64-unknown-linux-gnu/release/cncli`.
-  - On macOS (`aarch64-apple-darwin`) or Windows (`x86_64-pc-windows-msvc`), pass `--target <host-triple>` explicitly to `cargo` commands so Cargo targets the native host platform.
-
 ## Locked Local Verification Commands (CI Parity)
 
 Run the locked checks matching `.github/workflows/ci.yml`:
@@ -41,10 +45,10 @@ Run the locked checks matching `.github/workflows/ci.yml`:
 ```bash
 cargo check --locked
 cargo fmt --all -- --check
-cargo clippy --locked --release --target x86_64-unknown-linux-gnu -- -D warnings
+cargo clippy --locked --release -- -D warnings
 cargo clippy --locked --all-targets -- -D warnings
 cargo clippy --locked --release --all-targets -- -D warnings
-cargo test --locked --release --target x86_64-unknown-linux-gnu
+cargo test --locked --release
 ```
 
 Note: Full-epoch 432,000-slot VRF and `dashu-int` schedule tests in `--lib` are CPU-intensive in unoptimized debug builds; compile and run full suites with `--release`, or target fast integration suites directly during iteration:
@@ -56,6 +60,26 @@ cargo test --locked --test leaderlog_verifier
 cargo test --locked --release --test leaderlog_node_parity
 ```
 
+### Static `musl` Builds (Linux)
+
+Install `musl-tools`, `musl-dev`, `pkg-config`, `build-essential`, `zlib1g-dev`, and `jq` (so `cc`-backed crates compile cleanly and `tests/leaderlog_postgres_script.rs` executes without skipping):
+
+```bash
+# On x86_64 Linux:
+rustup target add x86_64-unknown-linux-musl
+cargo clippy --locked --release --target x86_64-unknown-linux-musl -- -D warnings
+cargo test --locked --release --target x86_64-unknown-linux-musl
+cargo build --locked --release --target x86_64-unknown-linux-musl
+
+# On ARM64 Linux (Ubuntu's musl-tools provides musl-gcc rather than aarch64-linux-musl-gcc):
+rustup target add aarch64-unknown-linux-musl
+CC_aarch64_unknown_linux_musl=musl-gcc cargo clippy --locked --release --target aarch64-unknown-linux-musl -- -D warnings
+CC_aarch64_unknown_linux_musl=musl-gcc cargo test --locked --release --target aarch64-unknown-linux-musl
+CC_aarch64_unknown_linux_musl=musl-gcc cargo build --locked --release --target aarch64-unknown-linux-musl
+```
+
+### Offline Loopback Test Suite
+
 When Linux network namespaces are available, CI also runs the offline loopback test suite:
 
 ```bash
@@ -63,13 +87,17 @@ cargo fetch --locked
 sudo unshare --net bash -c 'ip link set lo up; exec sudo -u "$1" env PATH="$2" RUSTUP_HOME="$3" CARGO_HOME="$4" cargo test --locked --offline' bash "$(id -un)" "$PATH" "$HOME/.rustup" "$HOME/.cargo"
 ```
 
-Release binary build and smoke verification:
+### Release Binary Build and Smoke Verification
 
 ```bash
-cargo build --locked --release --target x86_64-unknown-linux-gnu
-target/x86_64-unknown-linux-gnu/release/cncli --version
-target/x86_64-unknown-linux-gnu/release/cncli --help
+cargo build --locked --release
+target/release/cncli --version
+target/release/cncli --help
 ```
+
+### Submodule Hygiene
+
+The repository currently tracks zero Git submodules (`.gitmodules` is absent and `git ls-files --stage` contains zero mode-`160000` gitlinks). CI enforces consistency between `.gitmodules` and mode-`160000` index entries on every run.
 
 ## Leaderlog CLI Schedule Verifier
 
@@ -82,15 +110,15 @@ cargo build --locked --release
 
 # Replay all 25 committed fixtures (116 CLI runs, including 432,000-slot epochs)
 cargo test --locked --release --test leaderlog_verifier -- \
-  --verify-cli --cncli target/x86_64-unknown-linux-gnu/release/cncli
+  --verify-cli --cncli target/release/cncli
 
 # Replay the 107 sub-epoch CLI runs (slotCount <= 3600)
 cargo test --locked --release --test leaderlog_verifier -- \
-  --verify-cli --max-slots 3600 --cncli target/x86_64-unknown-linux-gnu/release/cncli
+  --verify-cli --max-slots 3600 --cncli target/release/cncli
 
 # Add --benchmark for 1 warmup + 5 timed runs of each 432,000-slot fixture
 cargo test --locked --release --test leaderlog_verifier -- \
-  --verify-cli --benchmark --cncli target/x86_64-unknown-linux-gnu/release/cncli
+  --verify-cli --benchmark --cncli target/release/cncli
 ```
 
 ### Full C-Corpus & Haskell-Oracle Verification (`--check` / `--refresh`)
@@ -103,7 +131,7 @@ ORACLE=$(cabal list-bin --project-file=tests/reference/leaderlog/cabal.project e
 
 cargo test --locked --release --test leaderlog_verifier -- \
   --check --ledger-source /path/to/pinned/cardano-ledger --oracle "$ORACLE" \
-  --cncli target/x86_64-unknown-linux-gnu/release/cncli
+  --cncli target/release/cncli
 ```
 
 Replace `--check` (and omit `--cncli`) with `--refresh` to regenerate `tests/data/leaderlog/*` from the pinned oracle.
