@@ -198,6 +198,16 @@ SHORT_SHA="${SHORT_SHA%"$EXPECTED_SUFFIX"}"
 [[ "$SHORT_SHA" =~ ^[0-9a-f]{7,40}$ && "$HEAD_SHA" == "${SHORT_SHA}"* ]]
 ```
 
+## Release Archive Contents
+
+Every release archive (`.tar.gz` on Linux/macOS targets, `.zip` on `x86_64-pc-windows-msvc`) bundles and verifies:
+
+- `cncli` (`0755` in `.tar.gz`) or `cncli.exe` (in `.zip`) at the archive root
+- `LICENSE` (`0644` in `.tar.gz`, LF-normalized) at the archive root
+- `scripts/` (`0755` directory in `.tar.gz`) containing every Git-tracked operator helper script `scripts/cncli-*.sh` (`0755` in `.tar.gz`, LF-normalized, excluding repo-only developer scripts such as `scripts/verify-local.sh`)
+
+Both `Package` and `Verify complete artifact set and checksums` fail closed on missing/extra files, CR/CRLF bytes, content mismatches, symlinks/hardlinks, duplicate or unsafe paths, AppleDouble `._*` entries, or unexpected tar permissions.
+
 ## Release Tag and Pre-Release Parity
 
 - Every `v*` release tag (`refs/tags/v*`) **must** match `[package].version` in `Cargo.toml` exactly: `GITHUB_REF_NAME == "v${version}"`.
