@@ -12,11 +12,13 @@
 
 `.github/workflows/ci.yml` builds, tests, and verifies release archives for:
 
-- `x86_64-unknown-linux-gnu` (`ubuntu22`)
-- `x86_64-unknown-linux-musl` (`ubuntu22`, static)
-- `aarch64-unknown-linux-musl` (`ubuntu24`, static)
+- `x86_64-unknown-linux-gnu` (`ubuntu22`, dynamic glibc)
+- `x86_64-unknown-linux-musl` (`ubuntu22`, static CRT via `[target.x86_64-unknown-linux-musl]` in `.cargo/config.toml`)
+- `aarch64-unknown-linux-musl` (`ubuntu24`, static CRT via `[target.aarch64-unknown-linux-musl]` in `.cargo/config.toml`)
 - `aarch64-apple-darwin` (`macos`)
 - `x86_64-pc-windows-msvc` (`windows`, static CRT via `[target.x86_64-pc-windows-msvc]` in `.cargo/config.toml`)
+
+`.cargo/config.toml` intentionally omits `[build]` overrides so bare `cargo` commands use the native host target (`target/debug` and `target/release`) across Linux, macOS, and Windows. Do **not** enable `+crt-static` globally or for `x86_64-unknown-linux-gnu`: `cncli` resolves hostnames via system `getaddrinfo`, and static-pie glibc builds embed `__evoke_link_warning_getaddrinfo` with runtime NSS `dlopen` hazards and break host proc-macro compilation.
 
 ## Verifying the Active Toolchain
 
@@ -95,6 +97,27 @@ target/release/cncli --version
 target/release/cncli --help
 ```
 
+### ELF Linkage Verification (Linux)
+
+CI verifies ELF linkage in `.github/workflows/ci.yml` (`Smoke built artifact`) to guard against accidental static glibc builds and accidental dynamic dependencies in `musl` archives:
+
+- **Dynamic `x86_64-unknown-linux-gnu`**: must contain `INTERP` and `(NEEDED) ... [libc.so.6]`, and must not embed `__evoke_link_warning_getaddrinfo`.
+- **Static `x86_64-unknown-linux-musl` / `aarch64-unknown-linux-musl`**: must omit both `INTERP` and `(NEEDED)` entries.
+
+```bash
+BINARY="target/x86_64-unknown-linux-gnu/release/cncli"
+prog_headers="$(readelf -lW "$BINARY")"
+dyn_section="$(readelf -dW "$BINARY")"
+grep -Eq '^[[:space:]]*INTERP([[:space:]]|$)' <<< "$prog_headers"
+grep -Eq '\(NEEDED\).*\[libc\.so\.6\]' <<< "$dyn_section"
+readelf -sW "$BINARY" | awk '/__evoke_link_warning_getaddrinfo/ { found = 1 } END { exit(found ? 1 : 0) }'
+
+# For static musl targets (x86_64-unknown-linux-musl or aarch64-unknown-linux-musl):
+BINARY="target/x86_64-unknown-linux-musl/release/cncli"
+! readelf -lW "$BINARY" | grep -Eq '^[[:space:]]*INTERP([[:space:]]|$)'
+! readelf -dW "$BINARY" | grep -Fq '(NEEDED)'
+```
+
 ### Submodule Hygiene
 
 The repository currently tracks zero Git submodules (`.gitmodules` is absent and `git ls-files --stage` contains zero mode-`160000` gitlinks). CI enforces consistency between `.gitmodules` and mode-`160000` index entries on every run.
@@ -126,7 +149,7 @@ git config core.hooksPath .githooks
 
 ### Cargo Aliases
 
-`.cargo/config.toml` defines aliases matching `.github/workflows/ci.yml` alongside `[target.x86_64-pc-windows-msvc]`:
+`.cargo/config.toml` defines aliases matching `.github/workflows/ci.yml` alongside the target-scoped static CRT sections:
 
 | Alias | Underlying Command |
 | --- | --- |

@@ -298,6 +298,36 @@ jobs:
           VERSION_OUTPUT="$("$BINARY" --version | tr -d '\r')"
           printf '%s\n' "$VERSION_OUTPUT"
           "$BINARY" --help
+          case "$TARGET" in
+            x86_64-unknown-linux-gnu)
+              prog_headers="$(readelf -lW "$BINARY")"
+              dyn_section="$(readelf -dW "$BINARY")"
+              grep -Eq '^[[:space:]]*INTERP([[:space:]]|$)' <<< "$prog_headers" || {
+                echo "Expected dynamic INTERP header in $BINARY" >&2
+                exit 1
+              }
+              grep -Eq '\(NEEDED\).*\[libc\.so\.6\]' <<< "$dyn_section" || {
+                echo "Expected dynamic NEEDED [libc.so.6] entry in $BINARY" >&2
+                exit 1
+              }
+              readelf -sW "$BINARY" | awk '/__evoke_link_warning_getaddrinfo/ { found = 1 } END { exit(found ? 1 : 0) }' || {
+                echo "Unexpected static glibc symbol __evoke_link_warning_getaddrinfo in $BINARY" >&2
+                exit 1
+              }
+              ;;
+            x86_64-unknown-linux-musl|aarch64-unknown-linux-musl)
+              prog_headers="$(readelf -lW "$BINARY")"
+              dyn_section="$(readelf -dW "$BINARY")"
+              if grep -Eq '^[[:space:]]*INTERP([[:space:]]|$)' <<< "$prog_headers"; then
+                echo "Unexpected dynamic INTERP header in static musl binary $BINARY" >&2
+                exit 1
+              fi
+              if grep -Fq '(NEEDED)' <<< "$dyn_section"; then
+                echo "Unexpected dynamic NEEDED entry in static musl binary $BINARY" >&2
+                exit 1
+              fi
+              ;;
+          esac
           PROJECT_VERSION="$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "cncli") | .version' | tr -d '\r')"
           EXPECTED_PREFIX="cncli v${PROJECT_VERSION} <"
           EXPECTED_SUFFIX="> (${TARGET})"
