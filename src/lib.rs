@@ -433,24 +433,23 @@ pub async fn start(cmd: &Command) -> Result<(), Box<dyn std::error::Error + Send
             nonce,
             epoch,
         } => {
-            leaderlog::calculate_leader_logs(
-                db,
+            leaderlog::calculate_leader_logs(&leaderlog::LeaderlogRequest {
+                db_path: db,
                 byron_genesis,
                 shelley_genesis,
-                pool_stake,
-                active_stake,
+                pool_stake: *pool_stake,
+                active_stake: *active_stake,
                 d,
-                extra_entropy,
+                extra_entropy: extra_entropy.as_deref(),
                 ledger_set,
                 pool_id,
-                pool_vrf_skey,
+                pool_vrf_skey_path: pool_vrf_skey,
                 timezone,
-                false,
                 consensus,
-                shelley_transition_epoch,
-                nonce,
-                epoch,
-            )?;
+                shelley_transition_epoch: *shelley_transition_epoch,
+                nonce: nonce.as_deref(),
+                epoch: *epoch,
+            })?;
         }
         Command::Nonce {
             db,
@@ -462,24 +461,16 @@ pub async fn start(cmd: &Command) -> Result<(), Box<dyn std::error::Error + Send
             consensus,
             epoch,
         } => {
-            leaderlog::calculate_leader_logs(
-                db,
+            leaderlog::calculate_epoch_nonce(&leaderlog::NonceRequest {
+                db_path: db,
                 byron_genesis,
                 shelley_genesis,
-                &0,
-                &0,
-                "0",
-                extra_entropy,
+                extra_entropy: extra_entropy.as_deref(),
                 ledger_set,
-                "nonce",
-                &PathBuf::new(),
-                "America/Los_Angeles",
-                true,
+                shelley_transition_epoch: *shelley_transition_epoch,
                 consensus,
-                shelley_transition_epoch,
-                &None,
-                epoch,
-            )?;
+                epoch: *epoch,
+            })?;
         }
         Command::Sendtip { config, cardano_node } => {
             let pooltool_config = pooltool::get_pooltool_config(config)?;
