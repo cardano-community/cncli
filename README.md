@@ -37,22 +37,34 @@ CNCLI is provided free of charge to the Cardano stake pool operator community. I
 
 ### Contributing
 
-Before submitting a pull request ensure that all tests pass, code is correctly formatted and linted, and that no common mistakes have been made, by running the following commands:
+CNCLI pins Rust `1.100.1` (with `rustfmt` and `clippy`) in `rust-toolchain.toml` and enforces repository hygiene, shell, workflow, and Rust checks locally via native Git hooks. Install `shellcheck` and `actionlint`, then activate the tracked pre-commit hook once per clone:
 
 ```bash
-cargo check
+git config core.hooksPath .githooks
 ```
 
-```bash
-cargo fmt --all -- --check
-```
+`.githooks/pre-commit` runs `scripts/verify-local.sh --staged` automatically before each commit. Before opening a pull request, run full CI parity locally:
 
 ```bash
-cargo clippy -- -D warnings
+scripts/verify-local.sh --ci
 ```
 
+You can also run the individual CI-equivalent commands or their matching `.cargo/config.toml` aliases (`cargo fmt-check`, `cargo check-locked`, `cargo lint`, `cargo test-release`, `cargo test-offline`):
+
 ```bash
-cargo test
+cargo check --locked          # alias: cargo check-locked
+cargo fmt --all -- --check    # alias: cargo fmt-check
+cargo clippy --locked --release --all-targets -- -D warnings  # alias: cargo lint
+cargo test --locked --release # alias: cargo test-release
+```
+
+Offline loopback test parity (isolated to `lo` on Linux when `unshare --net` is permitted, or `cargo test --locked --offline` otherwise):
+
+```bash
+cargo fetch --locked
+unshare --user --map-root-user --net bash -c 'ip link set lo up; exec cargo test --locked --offline'
+# Or without network namespace privileges:
+cargo test --locked --offline # alias: cargo test-offline
 ```
 
 The CLI outcome suite uses loopback peers to verify `sync --no-service` exits on

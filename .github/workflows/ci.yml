@@ -25,7 +25,7 @@ jobs:
           tar -xJf "$ARCHIVE" -C "$RUNNER_TEMP/lint-bin" --strip-components=1 shellcheck-v0.11.0/shellcheck
           echo "$RUNNER_TEMP/lint-bin" >> "$GITHUB_PATH"
           "$RUNNER_TEMP/lint-bin/shellcheck" --version
-          "$RUNNER_TEMP/lint-bin/shellcheck" scripts/*.sh
+          "$RUNNER_TEMP/lint-bin/shellcheck" .githooks/* scripts/*.sh
 
       - name: Run actionlint
         shell: bash
