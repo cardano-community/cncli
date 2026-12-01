@@ -25,6 +25,7 @@ use crate::nodeclient::blockstore::BlockStore;
 pub(crate) mod pooltool;
 
 const FIVE_SECS: Duration = Duration::from_secs(5);
+const SYNC_PIPELINE_MIN_REFILL: usize = 16;
 
 const BOOTSTRAP_POINTS: [(u64, [u8; 32]); 4] = [
     (
@@ -167,6 +168,21 @@ impl ChainObserver {
         }
     }
 
+    fn flush(&mut self) -> Result<(), Error> {
+        if let ChainSink::Store {
+            store,
+            pending,
+            shelley_genesis_hash,
+        } = &mut self.sink
+        {
+            if !pending.is_empty() {
+                store.save_block(pending, shelley_genesis_hash)?;
+                pending.clear();
+            }
+        }
+        Ok(())
+    }
+
     fn on_header(&mut self, header: BlockHeader, tip: &Tip) -> Result<Continuation, Error> {
         let block_number = header.block_number;
         let is_tip = block_number >= tip.1;
@@ -231,10 +247,10 @@ struct EraHeaderFields {
 }
 
 impl ChainObserver {
-    fn on_roll_forward(&mut self, content: &HeaderContent, tip: &Tip) -> Result<Continuation, Error> {
+    fn on_roll_forward(&mut self, content: &HeaderContent, tip: &Tip) -> Result<(Continuation, Option<u64>), Error> {
         if content.byron_prefix.is_some() {
             warn!("skipping byron block!");
-            return Ok(Continuation::Proceed);
+            return Ok((Continuation::Proceed, None));
         }
 
         let multi_era_header = MultiEraHeader::decode(content.variant, None, &content.cbor)?;
@@ -243,11 +259,11 @@ impl ChainObserver {
         let era_fields = match &multi_era_header {
             MultiEraHeader::EpochBoundary(_epoch_boundary_header) => {
                 warn!("skipping epoch boundary header!");
-                return Ok(Continuation::Proceed);
+                return Ok((Continuation::Proceed, None));
             }
             MultiEraHeader::Byron(_byron_header) => {
                 warn!("skipping byron block header!");
-                return Ok(Continuation::Proceed);
+                return Ok((Continuation::Proceed, None));
             }
             MultiEraHeader::ShelleyCompatible(header) => {
                 let body = &header.header_body;
@@ -286,9 +302,10 @@ impl ChainObserver {
             }
         };
 
-        self.on_header(
+        let block_number = multi_era_header.number();
+        let continuation = self.on_header(
             BlockHeader {
-                block_number: multi_era_header.number(),
+                block_number,
                 slot_number: multi_era_header.slot(),
                 hash: multi_era_header.hash().to_vec(),
                 prev_hash: multi_era_header
@@ -312,7 +329,9 @@ impl ChainObserver {
                 protocol_minor_version: era_fields.protocol_minor_version,
             },
             tip,
-        )
+        )?;
+
+        Ok((continuation, Some(block_number)))
     }
 
     fn on_rollback(&mut self, point: &Point) -> Result<Continuation, Error> {
@@ -375,7 +394,7 @@ fn get_intersect_blocks(block_store: &mut dyn BlockStore) -> Result<Vec<Point>, 
 }
 
 async fn do_chainsync(client: &mut chainsync::N2NClient, observer: &mut ChainObserver) -> Result<(), Error> {
-    match &mut observer.sink {
+    let mut pipeline = match &mut observer.sink {
         ChainSink::Store { store, .. } => {
             let points = get_intersect_blocks(store.as_mut())?;
             let (point, tip) = client.find_intersect(points).await?;
@@ -385,31 +404,59 @@ async fn do_chainsync(client: &mut chainsync::N2NClient, observer: &mut ChainObs
                 client.send_done().await?;
                 return Ok(());
             }
+            let mut pipeline = if observer.exit_when_tip_reached {
+                chainsync::Pipeline::stop_at_tip(chainsync::DEFAULT_PIPELINE_WINDOW)
+                    .with_min_refill(SYNC_PIPELINE_MIN_REFILL)
+            } else {
+                chainsync::Pipeline::follow_tip(chainsync::DEFAULT_PIPELINE_WINDOW)
+                    .with_min_refill(SYNC_PIPELINE_MIN_REFILL)
+            };
+            pipeline.reset_after_intersect(&tip);
+            pipeline
         }
         ChainSink::Tip(_) => {
             client.intersect_tip().await?;
+            chainsync::Pipeline::follow_tip(1)
         }
-    }
-    let mut next = client.request_next().await?;
-    loop {
+    };
+
+    let mut dropped_out = false;
+    while let Some(next) = pipeline.next(client).await? {
         match &next {
-            NextResponse::RollForward(content, tip) => match observer.on_roll_forward(content, tip)? {
-                Continuation::Proceed => next = client.request_next().await?,
-                Continuation::DropOut => {
-                    client.send_done().await?;
-                    return Ok(());
+            NextResponse::RollForward(content, tip) => {
+                let (continuation, block_number) = observer.on_roll_forward(content, tip)?;
+                if let Some(number) = block_number {
+                    pipeline.set_local_height(number);
                 }
-            },
+                if matches!(continuation, Continuation::DropOut) {
+                    dropped_out = true;
+                    if client.in_flight() == 0 {
+                        break;
+                    }
+                }
+            }
             NextResponse::RollBackward(point, _) => {
                 observer.on_rollback(point)?;
-                next = client.request_next().await?;
             }
-            NextResponse::Await => next = client.recv_while_must_reply().await?,
+            NextResponse::Await => {
+                if observer.exit_when_tip_reached {
+                    break;
+                }
+            }
         }
     }
+
+    observer.flush()?;
+    if observer.exit_when_tip_reached && !dropped_out {
+        observer.on_tip_reached()?;
+    }
+    if client.has_agency() {
+        client.send_done().await?;
+    }
+    Ok(())
 }
 
-// ponytail: pinned Pallas d1dfe10e abort never suspends; replace this guard if abort gains an await.
+// ponytail: pinned Pallas 9503f534 abort never suspends; replace this guard if abort gains an await.
 // One poll aborts both plexer tasks when the owning command future is cancelled.
 struct SessionCleanup {
     plexer: Option<pallas_network::multiplexer::RunningPlexer>,
@@ -1325,8 +1372,10 @@ mod tests {
                     let (sender, receiver) = tokio::sync::watch::channel(None);
                     let mut observer = ChainObserver::new(ChainSink::Tip(sender), true);
 
-                    let continuation = observer.on_roll_forward(&content, &Tip(Point::Origin, 100)).unwrap();
+                    let (continuation, block_number) =
+                        observer.on_roll_forward(&content, &Tip(Point::Origin, 100)).unwrap();
                     assert_eq!(continuation, Continuation::Proceed);
+                    assert_eq!(block_number, Some(42));
 
                     let actual = receiver.borrow().clone().expect("expected Shelley BlockHeader");
                     let expected = BlockHeader {
@@ -1353,8 +1402,9 @@ mod tests {
                     };
                     assert_eq!(actual, expected);
 
-                    let at_tip = observer.on_roll_forward(&content, &Tip(Point::Origin, 42)).unwrap();
+                    let (at_tip, at_tip_block) = observer.on_roll_forward(&content, &Tip(Point::Origin, 42)).unwrap();
                     assert_eq!(at_tip, Continuation::DropOut);
+                    assert_eq!(at_tip_block, Some(42));
                 }
             }
         });
@@ -1380,8 +1430,10 @@ mod tests {
                     let (sender, receiver) = tokio::sync::watch::channel(None);
                     let mut observer = ChainObserver::new(ChainSink::Tip(sender), false);
 
-                    let continuation = observer.on_roll_forward(&content, &Tip(Point::Origin, 100)).unwrap();
+                    let (continuation, block_number) =
+                        observer.on_roll_forward(&content, &Tip(Point::Origin, 100)).unwrap();
                     assert_eq!(continuation, Continuation::Proceed);
+                    assert_eq!(block_number, Some(84));
 
                     let actual = receiver.borrow().clone().expect("expected Babbage BlockHeader");
                     let expected = BlockHeader {
@@ -1423,10 +1475,11 @@ mod tests {
                 byron_prefix: Some((1, 42)),
                 cbor: vec![0xff],
             };
-            let continuation = observer
+            let (continuation, block_number) = observer
                 .on_roll_forward(&prefixed_byron, &Tip(Point::Origin, 100))
                 .unwrap();
             assert_eq!(continuation, Continuation::Proceed);
+            assert_eq!(block_number, None);
             assert!(receiver.borrow().is_none());
 
             let byron_cbor = encode_byron_header();
@@ -1449,5 +1502,687 @@ mod tests {
             assert!(receiver.borrow().is_none());
         });
         assert!(logs.contains("skipping byron block!"), "unexpected logs: {logs}");
+    }
+
+    #[derive(Clone)]
+    struct WireHeader {
+        content: HeaderContent,
+        point: Point,
+        hash: Vec<u8>,
+        slot: u64,
+    }
+
+    fn encoded_shelley_chain(count: u64) -> Vec<WireHeader> {
+        let mut chain = Vec::with_capacity(count as usize);
+        let mut prev = [0u8; 32];
+        for number in 1..=count {
+            let slot = number * 20;
+            let mut e = minicbor::Encoder::new(Vec::new());
+            e.array(2)
+                .unwrap()
+                .array(15)
+                .unwrap()
+                .u64(number)
+                .unwrap()
+                .u64(slot)
+                .unwrap()
+                .bytes(&prev)
+                .unwrap()
+                .bytes(&[11; 32])
+                .unwrap()
+                .bytes(&[12; 32])
+                .unwrap();
+            for marker in [number as u8, number.wrapping_add(10) as u8] {
+                e.array(2)
+                    .unwrap()
+                    .bytes(&[marker; 64])
+                    .unwrap()
+                    .bytes(&[marker; 80])
+                    .unwrap();
+            }
+            e.u64(1)
+                .unwrap()
+                .bytes(&[13; 32])
+                .unwrap()
+                .bytes(&[14; 32])
+                .unwrap()
+                .u64(0)
+                .unwrap()
+                .u64(0)
+                .unwrap()
+                .bytes(&[15; 64])
+                .unwrap()
+                .u64(2)
+                .unwrap()
+                .u64(0)
+                .unwrap()
+                .bytes(&[16; 448])
+                .unwrap();
+            let cbor = e.into_writer();
+            let hash = MultiEraHeader::decode(1, None, &cbor).unwrap().hash().to_vec();
+            prev.copy_from_slice(&hash);
+            chain.push(WireHeader {
+                content: HeaderContent {
+                    variant: 1,
+                    byron_prefix: None,
+                    cbor,
+                },
+                point: Point::Specific(slot, hash.clone()),
+                hash,
+                slot,
+            });
+        }
+        chain
+    }
+
+    async fn spawn_delay_proxy(
+        upstream: std::net::SocketAddr,
+        rtt: Duration,
+    ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let local_addr = listener.local_addr().unwrap();
+        let one_way = rtt / 2;
+        let handle = tokio::spawn(async move {
+            let Ok((client, _)) = listener.accept().await else {
+                return;
+            };
+            let _ = client.set_nodelay(true);
+            let Ok(server) = tokio::net::TcpStream::connect(upstream).await else {
+                return;
+            };
+            let _ = server.set_nodelay(true);
+            let (c_read, c_write) = client.into_split();
+            let (s_read, s_write) = server.into_split();
+
+            async fn forward(
+                mut reader: tokio::net::tcp::OwnedReadHalf,
+                mut writer: tokio::net::tcp::OwnedWriteHalf,
+                delay: Duration,
+            ) {
+                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(tokio::time::Instant, Vec<u8>)>();
+                let reader_task = tokio::spawn(async move {
+                    let mut buf = vec![0u8; 64 * 1024];
+                    loop {
+                        match reader.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if tx
+                                    .send((tokio::time::Instant::now() + delay, buf[..n].to_vec()))
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+                while let Some((deliver_at, data)) = rx.recv().await {
+                    if !delay.is_zero() {
+                        tokio::time::sleep_until(deliver_at).await;
+                    }
+                    if writer.write_all(&data).await.is_err() {
+                        break;
+                    }
+                }
+                let _ = writer.shutdown().await;
+                reader_task.abort();
+            }
+
+            let _ = tokio::join!(forward(c_read, s_write, one_way), forward(s_read, c_write, one_way));
+        });
+        (local_addr, handle)
+    }
+
+    #[tokio::test]
+    async fn stop_at_tip_pipelines_catchup_and_sends_done_without_overshoot() {
+        let headers = encoded_shelley_chain(150);
+        for use_redb in [false, true] {
+            let fixture = Fixture::new();
+            let path = fixture.0.join(if use_redb { "pipelined.redb" } else { "pipelined.db" });
+            let store: Box<dyn BlockStore + Send> = if use_redb {
+                Box::new(RedbBlockStore::new(&path).unwrap())
+            } else {
+                Box::new(SqLiteBlockStore::new(&path).unwrap())
+            };
+            let mut observer = ChainObserver::new(
+                ChainSink::Store {
+                    store,
+                    pending: Vec::new(),
+                    shelley_genesis_hash: "00".repeat(32),
+                },
+                true,
+            );
+
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let (client_bearer, server_bearer) = tokio::join!(
+                Bearer::connect_tcp(listener.local_addr().unwrap()),
+                Bearer::accept_tcp(&listener)
+            );
+            let mut client_plexer = Plexer::new(client_bearer.unwrap());
+            let mut client = chainsync::Client::new(client_plexer.subscribe_client(PROTOCOL_N2N_CHAIN_SYNC));
+            let client_plexer = client_plexer.spawn();
+
+            let mut server_plexer = Plexer::new(server_bearer.unwrap().0);
+            let server_channel = server_plexer.subscribe_server(PROTOCOL_N2N_CHAIN_SYNC);
+            let server_plexer = server_plexer.spawn();
+
+            let server_headers = headers.clone();
+            let server_task = tokio::spawn(async move {
+                let tip = Tip(
+                    server_headers.last().unwrap().point.clone(),
+                    server_headers.len() as u64,
+                );
+                let mut buf = pallas_network::multiplexer::ChannelBuffer::new(server_channel);
+                let msg: chainsync::Message<HeaderContent> = buf.recv_full_msg().await.unwrap();
+                assert!(matches!(msg, chainsync::Message::FindIntersect(_)));
+                buf.send_msg_chunks(&chainsync::Message::<HeaderContent>::IntersectFound(
+                    Point::Origin,
+                    tip.clone(),
+                ))
+                .await
+                .unwrap();
+
+                // Probe request #1 -> RollBackward(Origin, tip)
+                let msg: chainsync::Message<HeaderContent> = buf.recv_full_msg().await.unwrap();
+                assert!(matches!(msg, chainsync::Message::RequestNext));
+                buf.send_msg_chunks(&chainsync::Message::<HeaderContent>::RollBackward(
+                    Point::Origin,
+                    tip.clone(),
+                ))
+                .await
+                .unwrap();
+
+                // Probe request #2 -> first RollForward establishes local_height = 1
+                let msg: chainsync::Message<HeaderContent> = buf.recv_full_msg().await.unwrap();
+                assert!(matches!(msg, chainsync::Message::RequestNext));
+                buf.send_msg_chunks(&chainsync::Message::<HeaderContent>::RollForward(
+                    server_headers[0].content.clone(),
+                    tip.clone(),
+                ))
+                .await
+                .unwrap();
+
+                // Client should now pipeline a window burst before receiving header #2!
+                let mut queued = 0usize;
+                while queued < 32 {
+                    let msg: chainsync::Message<HeaderContent> =
+                        tokio::time::timeout(Duration::from_secs(2), buf.recv_full_msg())
+                            .await
+                            .expect("expected pipelined RequestNext burst")
+                            .unwrap();
+                    assert!(matches!(msg, chainsync::Message::RequestNext));
+                    queued += 1;
+                }
+                let max_queued = queued;
+
+                for hdr in &server_headers[1..] {
+                    if queued == 0 {
+                        let msg: chainsync::Message<HeaderContent> = buf.recv_full_msg().await.unwrap();
+                        assert!(matches!(msg, chainsync::Message::RequestNext));
+                    } else {
+                        queued -= 1;
+                    }
+                    buf.send_msg_chunks(&chainsync::Message::<HeaderContent>::RollForward(
+                        hdr.content.clone(),
+                        tip.clone(),
+                    ))
+                    .await
+                    .unwrap();
+                }
+
+                let done: chainsync::Message<HeaderContent> = buf.recv_full_msg().await.unwrap();
+                assert!(matches!(done, chainsync::Message::Done));
+                max_queued
+            });
+
+            do_chainsync(&mut client, &mut observer).await.unwrap();
+            assert_eq!(client.in_flight(), 0);
+            let max_queued = server_task.await.unwrap();
+            assert!(max_queued >= 32, "expected pipelined burst >= 32, got {max_queued}");
+
+            client_plexer.abort().await;
+            server_plexer.abort().await;
+            drop(observer);
+
+            let mut reopened: Box<dyn BlockStore + Send> = if use_redb {
+                Box::new(RedbBlockStore::new(&path).unwrap())
+            } else {
+                Box::new(SqLiteBlockStore::new(&path).unwrap())
+            };
+            assert_eq!(reopened.get_tip_slot_number().unwrap(), headers.last().unwrap().slot);
+            assert!(reopened
+                .find_block_by_hash(&hex::encode(&headers.last().unwrap().hash))
+                .unwrap()
+                .is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_at_tip_flushes_pending_and_exits_cleanly_on_mid_flight_tip_shrink() {
+        let headers = encoded_shelley_chain(20);
+        for shrink_via_rollback in [false, true] {
+            let fixture = Fixture::new();
+            let path = fixture.0.join("shrink.db");
+            let store = Box::new(SqLiteBlockStore::new(&path).unwrap());
+            let mut observer = ChainObserver::new(
+                ChainSink::Store {
+                    store,
+                    pending: Vec::new(),
+                    shelley_genesis_hash: "00".repeat(32),
+                },
+                true,
+            );
+            // Suppress periodic 5s flush so headers 1..5 stay in `pending` until tip completion.
+            observer.last_log_time = Instant::now();
+
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let (client_bearer, server_bearer) = tokio::join!(
+                Bearer::connect_tcp(listener.local_addr().unwrap()),
+                Bearer::accept_tcp(&listener)
+            );
+            let mut client_plexer = Plexer::new(client_bearer.unwrap());
+            let mut client = chainsync::Client::new(client_plexer.subscribe_client(PROTOCOL_N2N_CHAIN_SYNC));
+            let client_plexer = client_plexer.spawn();
+            let mut server_plexer = Plexer::new(server_bearer.unwrap().0);
+            let mut server =
+                chainsync::Server::<HeaderContent>::new(server_plexer.subscribe_server(PROTOCOL_N2N_CHAIN_SYNC));
+            let server_plexer = server_plexer.spawn();
+
+            let server_headers = headers.clone();
+            let server_task = tokio::spawn(async move {
+                let initial_tip = Tip(server_headers[19].point.clone(), 20);
+                let shrunken_tip = Tip(server_headers[4].point.clone(), 5);
+
+                assert!(matches!(
+                    server.recv_while_idle().await.unwrap(),
+                    Some(chainsync::ClientRequest::Intersect(_))
+                ));
+                server
+                    .send_intersect_found(Point::Origin, initial_tip.clone())
+                    .await
+                    .unwrap();
+
+                assert!(matches!(
+                    server.recv_while_idle().await.unwrap(),
+                    Some(chainsync::ClientRequest::RequestNext)
+                ));
+                server
+                    .send_roll_backward(Point::Origin, initial_tip.clone())
+                    .await
+                    .unwrap();
+
+                if shrink_via_rollback {
+                    for hdr in &server_headers[..6] {
+                        assert!(matches!(
+                            server.recv_while_idle().await.unwrap(),
+                            Some(chainsync::ClientRequest::RequestNext)
+                        ));
+                        server
+                            .send_roll_forward(hdr.content.clone(), initial_tip.clone())
+                            .await
+                            .unwrap();
+                    }
+                    // Peer rolls back its chain to block 5 (which is now tip) while extra requests remain queued.
+                    assert!(matches!(
+                        server.recv_while_idle().await.unwrap(),
+                        Some(chainsync::ClientRequest::RequestNext)
+                    ));
+                    server
+                        .send_roll_backward(server_headers[4].point.clone(), shrunken_tip)
+                        .await
+                        .unwrap();
+                    assert!(matches!(
+                        server.recv_while_idle().await.unwrap(),
+                        Some(chainsync::ClientRequest::RequestNext)
+                    ));
+                    server.send_await_reply().await.unwrap();
+                } else {
+                    for hdr in &server_headers[..4] {
+                        assert!(matches!(
+                            server.recv_while_idle().await.unwrap(),
+                            Some(chainsync::ClientRequest::RequestNext)
+                        ));
+                        server
+                            .send_roll_forward(hdr.content.clone(), initial_tip.clone())
+                            .await
+                            .unwrap();
+                    }
+                    assert!(matches!(
+                        server.recv_while_idle().await.unwrap(),
+                        Some(chainsync::ClientRequest::RequestNext)
+                    ));
+                    server
+                        .send_roll_forward(server_headers[4].content.clone(), shrunken_tip)
+                        .await
+                        .unwrap();
+                    assert!(matches!(
+                        server.recv_while_idle().await.unwrap(),
+                        Some(chainsync::ClientRequest::RequestNext)
+                    ));
+                    server.send_await_reply().await.unwrap();
+                }
+            });
+
+            tokio::time::timeout(Duration::from_secs(3), do_chainsync(&mut client, &mut observer))
+                .await
+                .expect("do_chainsync must not hang on stationary shrunken tip")
+                .unwrap();
+            server_task.await.unwrap();
+            client_plexer.abort().await;
+            server_plexer.abort().await;
+            observer.disconnected();
+            drop(observer);
+
+            let mut reopened = SqLiteBlockStore::new(&path).unwrap();
+            assert_eq!(reopened.get_tip_slot_number().unwrap(), headers[4].slot);
+        }
+    }
+
+    #[tokio::test]
+    async fn follow_tip_tapers_to_one_at_tip_and_sendtip_keeps_single_request_in_flight() {
+        let headers = encoded_shelley_chain(40);
+
+        // 1. Continuous store sync (`FollowTip` with window 64) pipelines catch-up and tapers to 1 at tip.
+        {
+            let fixture = Fixture::new();
+            let store = Box::new(SqLiteBlockStore::new(&fixture.0.join("follow.db")).unwrap());
+            let mut observer = ChainObserver::new(
+                ChainSink::Store {
+                    store,
+                    pending: Vec::new(),
+                    shelley_genesis_hash: "00".repeat(32),
+                },
+                false,
+            );
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let (client_bearer, server_bearer) = tokio::join!(
+                Bearer::connect_tcp(listener.local_addr().unwrap()),
+                Bearer::accept_tcp(&listener)
+            );
+            let mut client_plexer = Plexer::new(client_bearer.unwrap());
+            let mut client = chainsync::Client::new(client_plexer.subscribe_client(PROTOCOL_N2N_CHAIN_SYNC));
+            let client_plexer = client_plexer.spawn();
+            let mut server_plexer = Plexer::new(server_bearer.unwrap().0);
+            let mut buf = pallas_network::multiplexer::ChannelBuffer::new(
+                server_plexer.subscribe_server(PROTOCOL_N2N_CHAIN_SYNC),
+            );
+            let server_plexer = server_plexer.spawn();
+
+            let server_headers = headers.clone();
+            let server_future = async move {
+                let tip = Tip(
+                    server_headers.last().unwrap().point.clone(),
+                    server_headers.len() as u64,
+                );
+                let _: chainsync::Message<HeaderContent> = buf.recv_full_msg().await.unwrap();
+                buf.send_msg_chunks(&chainsync::Message::<HeaderContent>::IntersectFound(
+                    Point::Origin,
+                    tip.clone(),
+                ))
+                .await
+                .unwrap();
+
+                let _: chainsync::Message<HeaderContent> = buf.recv_full_msg().await.unwrap();
+                buf.send_msg_chunks(&chainsync::Message::<HeaderContent>::RollBackward(
+                    Point::Origin,
+                    tip.clone(),
+                ))
+                .await
+                .unwrap();
+
+                let _: chainsync::Message<HeaderContent> = buf.recv_full_msg().await.unwrap();
+                buf.send_msg_chunks(&chainsync::Message::<HeaderContent>::RollForward(
+                    server_headers[0].content.clone(),
+                    tip.clone(),
+                ))
+                .await
+                .unwrap();
+
+                // Verify pipelined catch-up burst (39 remaining headers -> 39 pipelined RequestNext).
+                for _ in 0..39 {
+                    let msg: chainsync::Message<HeaderContent> = buf.recv_full_msg().await.unwrap();
+                    assert!(matches!(msg, chainsync::Message::RequestNext));
+                }
+                for hdr in &server_headers[1..] {
+                    buf.send_msg_chunks(&chainsync::Message::<HeaderContent>::RollForward(
+                        hdr.content.clone(),
+                        tip.clone(),
+                    ))
+                    .await
+                    .unwrap();
+                }
+
+                // At tip, FollowTip sends exactly 1 live RequestNext and pauses after AwaitReply.
+                let live_req: chainsync::Message<HeaderContent> = buf.recv_full_msg().await.unwrap();
+                assert!(matches!(live_req, chainsync::Message::RequestNext));
+                buf.send_msg_chunks(&chainsync::Message::<HeaderContent>::AwaitReply)
+                    .await
+                    .unwrap();
+                assert!(
+                    tokio::time::timeout(
+                        Duration::from_millis(50),
+                        buf.recv_full_msg::<chainsync::Message<HeaderContent>>(),
+                    )
+                    .await
+                    .is_err(),
+                    "FollowTip must hold at 1 active request while awaiting live tip"
+                );
+            };
+
+            {
+                let driver = do_chainsync(&mut client, &mut observer);
+                tokio::pin!(driver);
+                tokio::select! {
+                    res = &mut driver => panic!("continuous FollowTip exited unexpectedly: {res:?}"),
+                    res = tokio::time::timeout(Duration::from_secs(3), server_future) => res.unwrap(),
+                }
+            }
+            client_plexer.abort().await;
+            server_plexer.abort().await;
+        }
+
+        // 2. `sendtip` (`ChainSink::Tip`) keeps at most 1 request in flight even when behind tip.
+        {
+            let (sender, receiver) = tokio::sync::watch::channel(None);
+            let mut observer = ChainObserver::new(ChainSink::Tip(sender), false);
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let (client_bearer, server_bearer) = tokio::join!(
+                Bearer::connect_tcp(listener.local_addr().unwrap()),
+                Bearer::accept_tcp(&listener)
+            );
+            let mut client_plexer = Plexer::new(client_bearer.unwrap());
+            let mut client = chainsync::Client::new(client_plexer.subscribe_client(PROTOCOL_N2N_CHAIN_SYNC));
+            let client_plexer = client_plexer.spawn();
+            let mut server_plexer = Plexer::new(server_bearer.unwrap().0);
+            let mut buf = pallas_network::multiplexer::ChannelBuffer::new(
+                server_plexer.subscribe_server(PROTOCOL_N2N_CHAIN_SYNC),
+            );
+            let server_plexer = server_plexer.spawn();
+
+            let server_headers = headers.clone();
+            let server_future = async move {
+                let intersect_tip = Tip(server_headers[0].point.clone(), 1);
+                let far_tip = Tip(server_headers[39].point.clone(), 40);
+
+                // `intersect_tip()` performs FindIntersect([Origin]) then FindIntersect([tip_point]).
+                let _: chainsync::Message<HeaderContent> = buf.recv_full_msg().await.unwrap();
+                buf.send_msg_chunks(&chainsync::Message::<HeaderContent>::IntersectFound(
+                    Point::Origin,
+                    intersect_tip.clone(),
+                ))
+                .await
+                .unwrap();
+                let _: chainsync::Message<HeaderContent> = buf.recv_full_msg().await.unwrap();
+                buf.send_msg_chunks(&chainsync::Message::<HeaderContent>::IntersectFound(
+                    server_headers[0].point.clone(),
+                    far_tip.clone(),
+                ))
+                .await
+                .unwrap();
+
+                let _: chainsync::Message<HeaderContent> = buf.recv_full_msg().await.unwrap();
+                buf.send_msg_chunks(&chainsync::Message::<HeaderContent>::RollBackward(
+                    server_headers[0].point.clone(),
+                    far_tip.clone(),
+                ))
+                .await
+                .unwrap();
+
+                for hdr in &server_headers[1..=3] {
+                    let req: chainsync::Message<HeaderContent> = buf.recv_full_msg().await.unwrap();
+                    assert!(matches!(req, chainsync::Message::RequestNext));
+                    // Verify no second pipelined RequestNext was sent alongside it!
+                    assert!(
+                        tokio::time::timeout(
+                            Duration::from_millis(20),
+                            buf.recv_full_msg::<chainsync::Message<HeaderContent>>(),
+                        )
+                        .await
+                        .is_err(),
+                        "sendtip must keep at most 1 RequestNext in flight"
+                    );
+                    buf.send_msg_chunks(&chainsync::Message::<HeaderContent>::RollForward(
+                        hdr.content.clone(),
+                        far_tip.clone(),
+                    ))
+                    .await
+                    .unwrap();
+                }
+
+                let req: chainsync::Message<HeaderContent> = buf.recv_full_msg().await.unwrap();
+                assert!(matches!(req, chainsync::Message::RequestNext));
+                buf.send_msg_chunks(&chainsync::Message::<HeaderContent>::AwaitReply)
+                    .await
+                    .unwrap();
+            };
+
+            {
+                let driver = do_chainsync(&mut client, &mut observer);
+                tokio::pin!(driver);
+                tokio::select! {
+                    res = &mut driver => panic!("sendtip exited unexpectedly: {res:?}"),
+                    res = tokio::time::timeout(Duration::from_secs(3), server_future) => res.unwrap(),
+                }
+            }
+            assert_eq!(receiver.borrow().as_ref().unwrap().block_number, 4);
+            client_plexer.abort().await;
+            server_plexer.abort().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn delayed_peer_5ms_and_20ms_rtt_exceed_stop_and_wait_ceiling() {
+        let headers = encoded_shelley_chain(250);
+        for (rtt_ms, blocks) in [(5u64, 250usize), (20u64, 200usize)] {
+            let rtt = Duration::from_millis(rtt_ms);
+            let slice = headers[..blocks].to_vec();
+            let fixture = Fixture::new();
+            let path = fixture.0.join(format!("wan-{rtt_ms}ms.db"));
+            let store = Box::new(SqLiteBlockStore::new(&path).unwrap());
+            let mut observer = ChainObserver::new(
+                ChainSink::Store {
+                    store,
+                    pending: Vec::new(),
+                    shelley_genesis_hash: "00".repeat(32),
+                },
+                true,
+            );
+
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let server_addr = listener.local_addr().unwrap();
+            let server_headers = slice.clone();
+            let server_task = tokio::spawn(async move {
+                let (bearer, _) = Bearer::accept_tcp(&listener).await.unwrap();
+                let mut plexer = Plexer::new(bearer);
+                let mut buf =
+                    pallas_network::multiplexer::ChannelBuffer::new(plexer.subscribe_server(PROTOCOL_N2N_CHAIN_SYNC));
+                let plexer = plexer.spawn();
+
+                let tip = Tip(
+                    server_headers.last().unwrap().point.clone(),
+                    server_headers.len() as u64,
+                );
+                let msg: chainsync::Message<HeaderContent> = buf.recv_full_msg().await.unwrap();
+                assert!(matches!(msg, chainsync::Message::FindIntersect(_)));
+                buf.send_msg_chunks(&chainsync::Message::<HeaderContent>::IntersectFound(
+                    Point::Origin,
+                    tip.clone(),
+                ))
+                .await
+                .unwrap();
+
+                let msg: chainsync::Message<HeaderContent> = buf.recv_full_msg().await.unwrap();
+                assert!(matches!(msg, chainsync::Message::RequestNext));
+                buf.send_msg_chunks(&chainsync::Message::<HeaderContent>::RollBackward(
+                    Point::Origin,
+                    tip.clone(),
+                ))
+                .await
+                .unwrap();
+
+                let mut queued = 0usize;
+                let mut max_in_flight = 0usize;
+                for hdr in &server_headers {
+                    if queued == 0 {
+                        let msg: chainsync::Message<HeaderContent> = buf.recv_full_msg().await.unwrap();
+                        assert!(matches!(msg, chainsync::Message::RequestNext));
+                        queued = 1;
+                    }
+                    loop {
+                        let next_msg = std::pin::pin!(buf.recv_full_msg::<chainsync::Message<HeaderContent>>());
+                        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+                        match Future::poll(next_msg, &mut cx) {
+                            std::task::Poll::Ready(Ok(chainsync::Message::RequestNext)) => queued += 1,
+                            std::task::Poll::Ready(other) => panic!("unexpected server message: {other:?}"),
+                            std::task::Poll::Pending => break,
+                        }
+                    }
+                    max_in_flight = max_in_flight.max(queued);
+                    queued -= 1;
+                    buf.send_msg_chunks(&chainsync::Message::<HeaderContent>::RollForward(
+                        hdr.content.clone(),
+                        tip.clone(),
+                    ))
+                    .await
+                    .unwrap();
+                }
+                assert_eq!(queued, 0);
+                let done: chainsync::Message<HeaderContent> = buf.recv_full_msg().await.unwrap();
+                assert!(matches!(done, chainsync::Message::Done));
+                plexer.abort().await;
+                max_in_flight
+            });
+
+            let (proxy_addr, proxy_task) = spawn_delay_proxy(server_addr, rtt).await;
+            let bearer = Bearer::connect_tcp(proxy_addr).await.unwrap();
+            let mut client_plexer = Plexer::new(bearer);
+            let mut client = chainsync::Client::new(client_plexer.subscribe_client(PROTOCOL_N2N_CHAIN_SYNC));
+            let client_plexer = client_plexer.spawn();
+
+            let started = Instant::now();
+            do_chainsync(&mut client, &mut observer).await.unwrap();
+            let elapsed = started.elapsed();
+
+            let max_in_flight = server_task.await.unwrap();
+            client_plexer.abort().await;
+            proxy_task.abort();
+            drop(observer);
+
+            let rate = blocks as f64 / elapsed.as_secs_f64();
+            let stop_and_wait_ceiling = 1000.0 / rtt_ms as f64;
+            assert!(
+                max_in_flight > 1,
+                "expected pipelined max_in_flight > 1 at {rtt_ms}ms RTT, got {max_in_flight}"
+            );
+            assert!(
+                rate > stop_and_wait_ceiling,
+                "expected pipelined throughput > {stop_and_wait_ceiling:.1} hdr/s at {rtt_ms}ms RTT, got {rate:.1} hdr/s ({blocks} blocks in {elapsed:?})"
+            );
+
+            let mut reopened = SqLiteBlockStore::new(&path).unwrap();
+            assert_eq!(reopened.get_tip_slot_number().unwrap(), slice.last().unwrap().slot);
+        }
     }
 }

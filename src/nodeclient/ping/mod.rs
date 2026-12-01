@@ -103,7 +103,7 @@ mod tests {
             let running_plexer = plexer.spawn();
             let mut server = handshake::N2NServer::new(channel);
             server
-                .handshake(handshake::n2n::VersionTable::v7_and_above(network_magic))
+                .handshake_negotiated(handshake::n2n::VersionTable::v7_and_above(network_magic))
                 .await
                 .unwrap();
             let _ = wait.await;
