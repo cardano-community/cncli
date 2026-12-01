@@ -1,10 +1,19 @@
 name: Validate
 
 on:
-  push: {}
+  push:
+    branches:
+      - develop
+    tags:
+      - 'v*'
+  pull_request:
 
 permissions:
   contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   lint:
@@ -41,7 +50,7 @@ jobs:
           "$RUNNER_TEMP/lint-bin/actionlint" .github/workflows/ci.yml
 
   build:
-    name: Build
+    name: Build (${{ matrix.job.target }})
     strategy:
       fail-fast: false
       matrix:
@@ -369,6 +378,7 @@ jobs:
 
       - name: Package
         id: package
+        if: startsWith(github.ref, 'refs/tags/v')
         shell: bash
         env:
           TARGET: ${{ matrix.job.target }}
@@ -625,6 +635,7 @@ jobs:
           printf 'PKG_NAME=%s\nPKG_PATH=%s\n' "$PKG_NAME" "$PKG_NAME" >> "$GITHUB_OUTPUT"
 
       - name: Upload Artifacts
+        if: startsWith(github.ref, 'refs/tags/v')
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
           name: ${{ steps.package.outputs.PKG_NAME }}

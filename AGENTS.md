@@ -198,6 +198,12 @@ SHORT_SHA="${SHORT_SHA%"$EXPECTED_SUFFIX"}"
 [[ "$SHORT_SHA" =~ ^[0-9a-f]{7,40}$ && "$HEAD_SHA" == "${SHORT_SHA}"* ]]
 ```
 
+## CI Triggers, Concurrency & Tag Gating
+
+- **Workflow triggers & checks**: `.github/workflows/ci.yml` triggers on `pull_request` and `push` to `develop` and `v*` tags, reporting `Lint` plus five distinct build matrix checks: `Build (x86_64-unknown-linux-gnu)`, `Build (x86_64-unknown-linux-musl)`, `Build (aarch64-unknown-linux-musl)`, `Build (aarch64-apple-darwin)`, and `Build (x86_64-pc-windows-msvc)`.
+- **Concurrency & release safety**: Superseded `pull_request` runs cancel in progress, while `develop` and `refs/tags/v*` runs never cancel mid-flight. Archive packaging, artifact uploads, build provenance attestation, and GitHub release publishing run only on `refs/tags/v*`.
+- **Least-privilege permissions**: Keep default workflow `permissions` set to `contents: read`, with write/OIDC/attestation permissions scoped strictly to the tag-gated `release` job. Do not introduce `pull_request_target`.
+
 ## Release Archive Contents
 
 Every release archive (`.tar.gz` on Linux/macOS targets, `.zip` on `x86_64-pc-windows-msvc`) bundles and verifies:
