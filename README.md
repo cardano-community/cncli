@@ -68,20 +68,32 @@ untouched and are not comparator authority. Extra arithmetic rows at `aRaw=10^34
 the oracle's division-by-zero error; production leadership uses the guarded integer
 reciprocal at the inclusive VRF bound.
 
+To replay all 116 committed schedule runs directly against a built `cncli` binary without C
+compilers or Haskell toolchains (or pass `--max-slots 3600` for the 107 sub-epoch schedule runs):
+
+```bash
+cargo build --release --locked
+cargo test --release --locked --test leaderlog_verifier -- \
+  --verify-cli --cncli target/x86_64-unknown-linux-gnu/release/cncli
+```
+
+To independently validate the untouched C corpus, check (or `--refresh`) every committed fixture
+against the pinned Haskell oracle, and run live differential checks:
+
 ```bash
 cabal build --project-file=tests/reference/leaderlog/cabal.project exe:jormanager-leaderlog-oracle
 ORACLE=$(cabal list-bin --project-file=tests/reference/leaderlog/cabal.project exe:jormanager-leaderlog-oracle)
 cargo build --release --locked
-python3 tests/reference/leaderlog/verify.py --check \
-  --ledger-source /path/to/pinned/cardano-ledger --oracle "$ORACLE" \
+cargo test --release --locked --test leaderlog_verifier -- \
+  --check --ledger-source /path/to/pinned/cardano-ledger --oracle "$ORACLE" \
   --cncli target/x86_64-unknown-linux-gnu/release/cncli
-NODE_ORACLE="$ORACLE" cargo test --release --lib live_node_differential -- --ignored
+NODE_ORACLE="$ORACLE" cargo test --release --locked --lib live_node_differential -- --ignored
 ```
 
 The verifier checks every assigned slot, emitted JSON, SQLite slot list and Blake2b hash
 using fresh temporary databases and the public zero-seed fixture key. Add `--benchmark`
 for one warmup and five measured runs of each 432,000-slot fixture, including child peak
-RSS. Repeat schedule tests with `RAYON_NUM_THREADS=1`, `2`, and `4` to check deterministic
+RSS when `/usr/bin/time` is available. Repeat schedule tests with `RAYON_NUM_THREADS=1`, `2`, and `4` to check deterministic
 ordering. The production loop prepares keys once and collects ordered 1024-slot chunks
 in windows bounded by the existing Rayon worker count.
 
