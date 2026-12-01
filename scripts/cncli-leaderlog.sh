@@ -36,7 +36,6 @@ byronGenesisFile="${byronGenesisFile:-/etc/cncli/mainnet-byron-genesis.json}"
 dbCnCli="${dbCnCli:-/var/lib/cncli/cncli.db}"
 binCardanoCli="${binCardanoCli:-/usr/local/bin/cardano-cli}"
 binCnCli="${binCnCli:-/usr/local/bin/cncli}"
-binPython3="${binPython3:-python3}"
 
 # ------------------------------------------------------------------------------
 # PostgreSQL connection (EDIT THESE)
@@ -54,7 +53,6 @@ binCnCli="${binCnCli:-cncli}"
 binJq="${binJq:-jq}"
 binMail="${binMail:-mail}"
 binTimeout="${binTimeout:-timeout}"
-binPython3="${binPython3:-python3}"
 
 # ------------------------------------------------------------------------------
 # Behavior / logging
