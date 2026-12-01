@@ -57,3 +57,9 @@ harness = false
 
 [build-dependencies]
 built = { version = "0.8.1", features = ["git2"] }
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.test]
+opt-level = 2

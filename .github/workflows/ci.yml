@@ -205,9 +205,17 @@ jobs:
             exit 1
           fi
 
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.job.target }}
+          cache-on-failure: true
+
       - name: Install cross
         if: ${{ matrix.job.use-cross }}
-        run: cargo install cross --version 0.2.5 --locked
+        uses: taiki-e/install-action@25f51f6b1bf4e18876107cece836f4f77ac17c8c # v2.90.7
+        with:
+          tool: cross@0.2.5
 
       - name: Verify cross toolchain
         if: ${{ matrix.job.use-cross }}
@@ -240,10 +248,6 @@ jobs:
             exit 1
           fi
 
-      - name: Run cargo check
-        if: ${{ matrix.job.target == 'x86_64-unknown-linux-gnu' }}
-        run: cargo check --locked
-
       - name: Run cargo fmt
         if: ${{ matrix.job.target == 'x86_64-unknown-linux-gnu' }}
         run: cargo fmt --all -- --check
@@ -261,15 +265,18 @@ jobs:
         run: cross test --locked --release --target ${{ matrix.job.target }}
 
       - name: Run cargo test
-        if: ${{ !matrix.job.use-cross }}
+        if: ${{ !matrix.job.use-cross && matrix.job.target != 'x86_64-unknown-linux-gnu' }}
         run: cargo test --locked --release --target ${{ matrix.job.target }}
+
+      - name: Prebuild release tests
+        if: ${{ matrix.job.target == 'x86_64-unknown-linux-gnu' }}
+        run: cargo test --locked --release --no-run --target x86_64-unknown-linux-gnu
 
       - name: Run offline suite with loopback-only networking
         if: ${{ matrix.job.target == 'x86_64-unknown-linux-gnu' }}
         shell: bash
         run: |
-          cargo fetch --locked
-          sudo unshare --net bash -c 'ip link set lo up; exec sudo -u "$1" env PATH="$2" RUSTUP_HOME="$3" CARGO_HOME="$4" cargo test --locked --offline' bash "$(id -un)" "$PATH" "$HOME/.rustup" "$HOME/.cargo"
+          sudo unshare --net bash -c 'ip link set lo up; exec sudo -u "$1" env PATH="$2" RUSTUP_HOME="$3" CARGO_HOME="$4" CARGO_INCREMENTAL=0 cargo test --locked --release --offline --target x86_64-unknown-linux-gnu' bash "$(id -un)" "$PATH" "${RUSTUP_HOME:-$HOME/.rustup}" "${CARGO_HOME:-$HOME/.cargo}"
 
       - name: Build Release (cross)
         if: ${{ matrix.job.use-cross }}
