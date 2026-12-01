@@ -16,7 +16,7 @@ use pallas_math::math::FixedDecimal;
 use serde::{Deserialize, Serialize};
 use serde_aux::prelude::deserialize_number_from_string;
 use std::fs::File;
-use std::io::{stdout, BufReader};
+use std::io::{stdout, BufReader, Write};
 use std::path::Path;
 use std::str::FromStr;
 use std::time::{Duration, Instant};
@@ -356,30 +356,63 @@ fn get_current_epoch(byron: &ByronGenesis, shelley: &ShelleyGenesis, shelley_tra
     shelley_transition_epoch + ((current_time_sec - byron_end_time_sec) / slot_length / epoch_length)
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn calculate_leader_logs(
-    db_path: &Path,
-    byron_genesis: &Path,
-    shelley_genesis: &Path,
-    pool_stake: &u64,
-    active_stake: &u64,
-    d: &str,
-    extra_entropy: &Option<String>,
-    ledger_set: &LedgerSet,
-    pool_id: &str,
-    pool_vrf_skey_path: &Path,
-    timezone: &str,
-    is_just_nonce: bool,
-    consensus: &str,
-    shelley_transition_epoch: &Option<u64>,
-    nonce: &Option<String>,
-    epoch: &Option<u64>,
-) -> Result<(), Error> {
-    debug!("calculate_leader_logs() start");
-    let tz: Tz = timezone
-        .parse::<Tz>()
-        .map_err(|_| Error::Leaderlog("Invalid timezone".to_string()))?;
+#[derive(Debug)]
+pub(crate) struct NonceRequest<'a> {
+    pub(crate) db_path: &'a Path,
+    pub(crate) byron_genesis: &'a Path,
+    pub(crate) shelley_genesis: &'a Path,
+    pub(crate) extra_entropy: Option<&'a str>,
+    pub(crate) ledger_set: &'a LedgerSet,
+    pub(crate) shelley_transition_epoch: Option<u64>,
+    pub(crate) consensus: &'a str,
+    pub(crate) epoch: Option<u64>,
+}
 
+#[derive(Debug)]
+pub(crate) struct LeaderlogRequest<'a> {
+    pub(crate) db_path: &'a Path,
+    pub(crate) byron_genesis: &'a Path,
+    pub(crate) shelley_genesis: &'a Path,
+    pub(crate) pool_stake: u64,
+    pub(crate) active_stake: u64,
+    pub(crate) d: &'a str,
+    pub(crate) extra_entropy: Option<&'a str>,
+    pub(crate) ledger_set: &'a LedgerSet,
+    pub(crate) pool_id: &'a str,
+    pub(crate) pool_vrf_skey_path: &'a Path,
+    pub(crate) timezone: &'a str,
+    pub(crate) consensus: &'a str,
+    pub(crate) shelley_transition_epoch: Option<u64>,
+    pub(crate) nonce: Option<&'a str>,
+    pub(crate) epoch: Option<u64>,
+}
+
+struct StoreAndGenesis {
+    block_store: Box<dyn BlockStore + Send>,
+    byron: ByronGenesis,
+    shelley: ShelleyGenesis,
+}
+
+struct EpochNonceParams<'a> {
+    block_store: &'a mut (dyn BlockStore + Send),
+    byron: &'a ByronGenesis,
+    shelley: &'a ShelleyGenesis,
+    extra_entropy: Option<&'a str>,
+    ledger_set: &'a LedgerSet,
+    consensus: &'a str,
+    shelley_transition_epoch: Option<u64>,
+    nonce: Option<&'a str>,
+    epoch: Option<u64>,
+}
+
+struct ResolvedEpochNonce {
+    shelley_transition_epoch: u64,
+    epoch: u64,
+    first_slot_of_epoch: u64,
+    epoch_nonce: Hash<32>,
+}
+
+fn validate_common_paths(db_path: &Path, byron_genesis: &Path, shelley_genesis: &Path) -> Result<(), Error> {
     if !db_path.exists() {
         return Err(Error::Leaderlog(format!(
             "Invalid Path: --db {}",
@@ -401,13 +434,15 @@ pub(crate) fn calculate_leader_logs(
         )));
     }
 
-    if !is_just_nonce && !pool_vrf_skey_path.exists() {
-        return Err(Error::Leaderlog(format!(
-            "Invalid Path: --pool_vrf_skey {}",
-            pool_vrf_skey_path.to_string_lossy()
-        )));
-    }
+    Ok(())
+}
 
+fn open_store_and_genesis(
+    db_path: &Path,
+    byron_genesis: &Path,
+    shelley_genesis: &Path,
+    consensus: &str,
+) -> Result<StoreAndGenesis, Error> {
     if consensus != "praos" && consensus != "tpraos" && consensus != "cpraos" {
         return Err(Error::Leaderlog(format!("Invalid Consensus: --consensus {consensus}")));
     }
@@ -415,7 +450,7 @@ pub(crate) fn calculate_leader_logs(
     // check if db_path is a redb database based on magic number
     let use_redb = is_redb_database(db_path)?;
 
-    let mut block_store: Box<dyn BlockStore + Send> = if use_redb {
+    let block_store: Box<dyn BlockStore + Send> = if use_redb {
         Box::new(RedbBlockStore::new(db_path)?)
     } else {
         Box::new(SqLiteBlockStore::new(db_path)?)
@@ -431,30 +466,31 @@ pub(crate) fn calculate_leader_logs(
             "Genesis slot and epoch lengths must be nonzero".to_string(),
         ));
     }
-    let d = ExactRatio::from_text(d)
-        .map_err(|_| Error::Leaderlog("Invalid leader schedule stake or probability parameters".to_string()))?;
-    if !is_just_nonce && (*active_stake == 0 || pool_stake > active_stake) {
-        return Err(Error::Leaderlog(
-            "Invalid leader schedule stake or probability parameters".to_string(),
-        ));
-    }
 
-    let shelley_transition_epoch = match *shelley_transition_epoch {
-        None => guess_shelley_transition_epoch(shelley.network_magic),
+    Ok(StoreAndGenesis {
+        block_store,
+        byron,
+        shelley,
+    })
+}
+
+fn resolve_epoch_and_nonce(params: EpochNonceParams<'_>) -> Result<ResolvedEpochNonce, Error> {
+    let shelley_transition_epoch = match params.shelley_transition_epoch {
+        None => guess_shelley_transition_epoch(params.shelley.network_magic),
         Some(value) => value,
     };
 
-    let extra_entropy_vec = extra_entropy.as_ref().map(hex::decode).transpose()?;
+    let extra_entropy_vec = params.extra_entropy.map(hex::decode).transpose()?;
 
-    let tip_slot_number = match nonce {
+    let tip_slot_number = match params.nonce {
         Some(_) => {
             // pretend we're on tip
-            let now_slot_number = get_current_slot(&byron, &shelley, shelley_transition_epoch)?;
+            let now_slot_number = get_current_slot(params.byron, params.shelley, shelley_transition_epoch)?;
             debug!("now_slot_number: {}", now_slot_number);
             now_slot_number
         }
         None => {
-            let tip_slot_number = block_store.get_tip_slot_number()?;
+            let tip_slot_number = params.block_store.get_tip_slot_number()?;
             debug!("tip_slot_number: {}", tip_slot_number);
             tip_slot_number
         }
@@ -463,14 +499,14 @@ pub(crate) fn calculate_leader_logs(
         return Err(Error::Leaderlog("db not fully synced!".to_string()));
     }
 
-    let current_epoch = get_current_epoch(&byron, &shelley, shelley_transition_epoch);
+    let current_epoch = get_current_epoch(params.byron, params.shelley, shelley_transition_epoch);
 
-    let epoch_offset = match epoch {
+    let epoch_offset = match params.epoch {
         Some(epoch) => {
-            if *epoch > current_epoch || *epoch <= shelley_transition_epoch {
+            if epoch > current_epoch || epoch <= shelley_transition_epoch {
                 return Err(Error::Leaderlog(format!("Invalid Epoch: --epoch {epoch}, current_epoch: {current_epoch}, shelley_transition_epoch: {shelley_transition_epoch}")));
             }
-            current_epoch - *epoch
+            current_epoch - epoch
         }
         None => 0,
     };
@@ -478,29 +514,30 @@ pub(crate) fn calculate_leader_logs(
 
     // pretend we're on a different slot number if we want to calculate past or future epochs.
     let additional_slots: i64 = match epoch_offset {
-        0 => match ledger_set {
-            LedgerSet::Mark => shelley.epoch_length as i64,
+        0 => match params.ledger_set {
+            LedgerSet::Mark => params.shelley.epoch_length as i64,
             LedgerSet::Set => 0,
-            LedgerSet::Go => -(shelley.epoch_length as i64),
+            LedgerSet::Go => -(params.shelley.epoch_length as i64),
         },
-        _ => -((shelley.epoch_length * epoch_offset) as i64),
+        _ => -((params.shelley.epoch_length * epoch_offset) as i64),
     };
 
     let (epoch, first_slot_of_epoch) = get_first_slot_of_epoch(
-        &byron,
-        &shelley,
+        params.byron,
+        params.shelley,
         (tip_slot_number as i64 + additional_slots) as u64,
         shelley_transition_epoch,
     );
     debug!("epoch: {}", epoch);
 
-    let epoch_nonce: Hash<32> = match nonce {
-        Some(nonce) => Hash::<32>::from_str(nonce.as_str())?,
+    let epoch_nonce: Hash<32> = match params.nonce {
+        Some(nonce) => Hash::<32>::from_str(nonce)?,
         None => {
             // Make sure we're fully sync'd
-            let tip_time = slot_to_naivedatetime(&byron, &shelley, tip_slot_number, shelley_transition_epoch)
-                .and_utc()
-                .timestamp();
+            let tip_time =
+                slot_to_naivedatetime(params.byron, params.shelley, tip_slot_number, shelley_transition_epoch)
+                    .and_utc()
+                    .timestamp();
             let system_time = Utc::now().timestamp();
             if system_time - tip_time > 900 {
                 return Err(Error::Leaderlog(format!(
@@ -509,18 +546,18 @@ pub(crate) fn calculate_leader_logs(
             }
 
             let first_slot_of_prev_epoch = first_slot_of_epoch
-                .checked_sub(shelley.epoch_length)
+                .checked_sub(params.shelley.epoch_length)
                 .ok_or_else(slot_range_error)?;
             debug!("first_slot_of_epoch: {}", first_slot_of_epoch);
             debug!("first_slot_of_prev_epoch: {}", first_slot_of_prev_epoch);
-            let stability_window_multiplier = match consensus {
+            let stability_window_multiplier = match params.consensus {
                 "cpraos" => 4u64,
                 _ => 3u64,
             };
             let stability_window = stability_window(
-                byron.protocol_consts.k,
+                params.byron.protocol_consts.k,
                 stability_window_multiplier,
-                &shelley.active_slots_coeff,
+                &params.shelley.active_slots_coeff,
             )?;
             let stability_window_start = first_slot_of_epoch
                 .checked_sub(stability_window)
@@ -530,32 +567,121 @@ pub(crate) fn calculate_leader_logs(
             let stability_window_start_plus_1_min =
                 stability_window_start.checked_add(60).ok_or_else(slot_range_error)?;
 
-            let tip_slot_number = block_store.get_tip_slot_number()?;
+            let tip_slot_number = params.block_store.get_tip_slot_number()?;
             if tip_slot_number < stability_window_start_plus_1_min {
                 return Err(Error::Leaderlog(format!(
                     "Not enough blocks sync'd to calculate! Try again later after slot {stability_window_start_plus_1_min} is sync'd."
                 )));
             }
 
-            let nc = block_store.get_eta_v_before_slot(stability_window_start)?;
+            let nc = params.block_store.get_eta_v_before_slot(stability_window_start)?;
             debug!("nc: {}", nc);
 
-            let nh = block_store.get_prev_hash_before_slot(first_slot_of_prev_epoch)?;
+            let nh = params.block_store.get_prev_hash_before_slot(first_slot_of_prev_epoch)?;
             debug!("nh: {}", nh);
 
-            debug!("extra_entropy: {:?}", extra_entropy);
+            debug!("extra_entropy: {:?}", &params.extra_entropy);
             generate_epoch_nonce(nc, nh, extra_entropy_vec.as_deref())
         }
     };
 
-    if is_just_nonce {
-        crate::write_line(&mut stdout().lock(), &hex::encode(epoch_nonce))?;
-        return Ok(());
+    Ok(ResolvedEpochNonce {
+        shelley_transition_epoch,
+        epoch,
+        first_slot_of_epoch,
+        epoch_nonce,
+    })
+}
+
+pub(crate) fn calculate_epoch_nonce(request: &NonceRequest<'_>) -> Result<(), Error> {
+    calculate_epoch_nonce_with_writer(request, &mut stdout().lock())
+}
+
+fn calculate_epoch_nonce_with_writer(request: &NonceRequest<'_>, out: &mut impl Write) -> Result<(), Error> {
+    debug!("calculate_epoch_nonce() start");
+    validate_common_paths(request.db_path, request.byron_genesis, request.shelley_genesis)?;
+    let StoreAndGenesis {
+        mut block_store,
+        byron,
+        shelley,
+    } = open_store_and_genesis(
+        request.db_path,
+        request.byron_genesis,
+        request.shelley_genesis,
+        request.consensus,
+    )?;
+
+    let resolved = resolve_epoch_and_nonce(EpochNonceParams {
+        block_store: block_store.as_mut(),
+        byron: &byron,
+        shelley: &shelley,
+        extra_entropy: request.extra_entropy,
+        ledger_set: request.ledger_set,
+        consensus: request.consensus,
+        shelley_transition_epoch: request.shelley_transition_epoch,
+        nonce: None,
+        epoch: request.epoch,
+    })?;
+
+    crate::write_line(out, &hex::encode(resolved.epoch_nonce))?;
+    Ok(())
+}
+
+pub(crate) fn calculate_leader_logs(request: &LeaderlogRequest<'_>) -> Result<(), Error> {
+    debug!("calculate_leader_logs() start");
+    let tz: Tz = request
+        .timezone
+        .parse::<Tz>()
+        .map_err(|_| Error::Leaderlog("Invalid timezone".to_string()))?;
+
+    validate_common_paths(request.db_path, request.byron_genesis, request.shelley_genesis)?;
+
+    if !request.pool_vrf_skey_path.exists() {
+        return Err(Error::Leaderlog(format!(
+            "Invalid Path: --pool_vrf_skey {}",
+            request.pool_vrf_skey_path.to_string_lossy()
+        )));
     }
+
+    let StoreAndGenesis {
+        mut block_store,
+        byron,
+        shelley,
+    } = open_store_and_genesis(
+        request.db_path,
+        request.byron_genesis,
+        request.shelley_genesis,
+        request.consensus,
+    )?;
+
+    let d = ExactRatio::from_text(request.d)
+        .map_err(|_| Error::Leaderlog("Invalid leader schedule stake or probability parameters".to_string()))?;
+    if request.active_stake == 0 || request.pool_stake > request.active_stake {
+        return Err(Error::Leaderlog(
+            "Invalid leader schedule stake or probability parameters".to_string(),
+        ));
+    }
+
+    let ResolvedEpochNonce {
+        shelley_transition_epoch,
+        epoch,
+        first_slot_of_epoch,
+        epoch_nonce,
+    } = resolve_epoch_and_nonce(EpochNonceParams {
+        block_store: block_store.as_mut(),
+        byron: &byron,
+        shelley: &shelley,
+        extra_entropy: request.extra_entropy,
+        ledger_set: request.ledger_set,
+        consensus: request.consensus,
+        shelley_transition_epoch: request.shelley_transition_epoch,
+        nonce: request.nonce,
+        epoch: request.epoch,
+    })?;
 
     debug!("epoch_nonce: {}", hex::encode(epoch_nonce));
 
-    let pool_vrf_skey = read_vrf_key(pool_vrf_skey_path)?;
+    let pool_vrf_skey = read_vrf_key(request.pool_vrf_skey_path)?;
     if pool_vrf_skey.key_type != "VrfSigningKey_PraosVRF" {
         return Err(Error::Leaderlog(
             "Pool VRF Skey must be of type: VrfSigningKey_PraosVRF".to_string(),
@@ -567,12 +693,12 @@ pub(crate) fn calculate_leader_logs(
         ));
     }
 
-    let sigma = FixedDecimal::from(*pool_stake) / FixedDecimal::from(*active_stake);
+    let sigma = FixedDecimal::from(request.pool_stake) / FixedDecimal::from(request.active_stake);
     debug!("sigma: {}", &sigma);
     debug!("decentralization_param: {:?}", &d);
 
     let active_slots_coeff = shelley.active_slots_coeff.to_fixed();
-    let d_multiplier = if consensus == "tpraos" {
+    let d_multiplier = if request.consensus == "tpraos" {
         ExactRatio {
             numerator: d.denominator - d.numerator,
             denominator: d.denominator,
@@ -590,29 +716,29 @@ pub(crate) fn calculate_leader_logs(
         status: "ok".to_string(),
         epoch,
         epoch_nonce: hex::encode(epoch_nonce),
-        consensus: consensus.to_string(),
+        consensus: request.consensus.to_string(),
         epoch_slots: 0,
         epoch_slots_ideal,
         max_performance: 0.0,
-        pool_id: pool_id.to_string(),
+        pool_id: request.pool_id.to_string(),
         sigma: f64::from_str(&sigma.to_string())?,
-        active_stake: *pool_stake,
-        total_active_stake: *active_stake,
+        active_stake: request.pool_stake,
+        total_active_stake: request.active_stake,
         d: f64::from_str(&d.to_fixed().to_string())?,
         f: f64::from_str(&shelley.active_slots_coeff.to_fixed().to_string())?,
         assigned_slots: vec![],
     };
 
     let threshold = election::LeaderThreshold::new(
-        *pool_stake,
-        *active_stake,
+        request.pool_stake,
+        request.active_stake,
         &shelley.active_slots_coeff,
-        if consensus == "tpraos" { 64 } else { 32 },
+        if request.consensus == "tpraos" { 64 } else { 32 },
     )?;
     let assigned_slots = election::calculate_schedule(
         first_slot_of_epoch,
         shelley.epoch_length,
-        consensus,
+        request.consensus,
         &d,
         &epoch_nonce,
         &pool_vrf_skey.key,
@@ -650,7 +776,13 @@ pub(crate) fn calculate_leader_logs(
 
     let hash = Hasher::<256>::hash(slots.as_bytes()).to_string();
 
-    block_store.save_slots(epoch, pool_id, assigned_slots.len() as u64, slots.as_str(), &hash)?;
+    block_store.save_slots(
+        epoch,
+        request.pool_id,
+        assigned_slots.len() as u64,
+        slots.as_str(),
+        &hash,
+    )?;
 
     crate::write_json(&mut stdout().lock(), &leader_log)?;
 
@@ -847,63 +979,338 @@ mod tests {
 
     #[test]
     fn short_key_cannot_save_even_an_overlay_only_schedule() {
-        use super::{calculate_leader_logs, BlockStore, SqLiteBlockStore};
+        use super::{calculate_leader_logs, BlockStore, LeaderlogRequest, SqLiteBlockStore};
         use std::fs;
-        let directory = std::env::temp_dir().join(format!("cncli-leaderlog-{}", uuid::Uuid::now_v7()));
-        fs::create_dir(&directory).unwrap();
-        let db = directory.join("chain.db");
-        let byron = directory.join("byron.json");
-        let shelley = directory.join("shelley.json");
-        let key = directory.join("vrf.skey");
-        drop(SqLiteBlockStore::new(&db).unwrap());
-        fs::write(
-            &byron,
-            serde_json::to_vec(&serde_json::json!({
-                "startTime": Utc::now().timestamp() - 1000,
-                "protocolConsts": {"k": 1},
-                "blockVersionData": {"slotDuration": "1000"}
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        fs::write(
-            &shelley,
-            r#"{"activeSlotsCoeff":0.05,"networkMagic":42,"slotLength":1,"epochLength":100}"#,
-        )
-        .unwrap();
-        fs::write(
-            &key,
-            serde_json::to_vec(&serde_json::json!({
-                "type": "VrfSigningKey_PraosVRF",
-                "cborHex": format!("581f{}", "00".repeat(31))
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        for consensus in ["praos", "tpraos", "cpraos"] {
-            let result = calculate_leader_logs(
-                &db,
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(std::io::sink)
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            let directory = std::env::temp_dir().join(format!("cncli-leaderlog-{}", uuid::Uuid::now_v7()));
+            fs::create_dir(&directory).unwrap();
+            let db = directory.join("chain.db");
+            let byron = directory.join("byron.json");
+            let shelley = directory.join("shelley.json");
+            let key = directory.join("vrf.skey");
+            let missing_key = directory.join("missing-vrf.skey");
+            drop(SqLiteBlockStore::new(&db).unwrap());
+            fs::write(
                 &byron,
+                serde_json::to_vec(&serde_json::json!({
+                    "startTime": Utc::now().timestamp() - 1000,
+                    "protocolConsts": {"k": 1},
+                    "blockVersionData": {"slotDuration": "1000"}
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            fs::write(
                 &shelley,
-                &1,
-                &100,
-                "1",
-                &None,
-                &crate::LedgerSet::Set,
-                "test-pool",
+                r#"{"activeSlotsCoeff":0.05,"networkMagic":42,"slotLength":1,"epochLength":100}"#,
+            )
+            .unwrap();
+            fs::write(
                 &key,
-                "UTC",
-                false,
-                consensus,
-                &Some(0),
-                &Some("00".repeat(32)),
-                &Some(2),
+                serde_json::to_vec(&serde_json::json!({
+                    "type": "VrfSigningKey_PraosVRF",
+                    "cborHex": format!("581f{}", "00".repeat(31))
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            let nonce = "00".repeat(32);
+            let missing_key_err = calculate_leader_logs(&LeaderlogRequest {
+                db_path: &db,
+                byron_genesis: &byron,
+                shelley_genesis: &shelley,
+                pool_stake: 1,
+                active_stake: 100,
+                d: "1",
+                extra_entropy: None,
+                ledger_set: &crate::LedgerSet::Set,
+                pool_id: "test-pool",
+                pool_vrf_skey_path: &missing_key,
+                timezone: "UTC",
+                consensus: "InvalidConsensusShouldFailAfterMissingKey",
+                shelley_transition_epoch: Some(0),
+                nonce: Some(&nonce),
+                epoch: Some(2),
+            });
+            assert!(
+                matches!(missing_key_err, Err(super::Error::Leaderlog(ref msg)) if msg.starts_with("Invalid Path: --pool_vrf_skey")),
+                "{missing_key_err:?}"
             );
-            assert!(matches!(result, Err(super::Error::Leaderlog(_))));
-            let mut store = SqLiteBlockStore::new(&db).unwrap();
-            assert!(store.get_current_slots(2, "test-pool").is_err());
-        }
-        fs::remove_dir_all(directory).unwrap();
+            for (pool_stake, active_stake) in [(0, 0), (101, 100)] {
+                let stake_err = calculate_leader_logs(&LeaderlogRequest {
+                    db_path: &db,
+                    byron_genesis: &byron,
+                    shelley_genesis: &shelley,
+                    pool_stake,
+                    active_stake,
+                    d: "0",
+                    extra_entropy: None,
+                    ledger_set: &crate::LedgerSet::Set,
+                    pool_id: "test-pool",
+                    pool_vrf_skey_path: &key,
+                    timezone: "UTC",
+                    consensus: "cpraos",
+                    shelley_transition_epoch: Some(0),
+                    nonce: Some(&nonce),
+                    epoch: Some(2),
+                });
+                assert!(
+                    matches!(stake_err, Err(super::Error::Leaderlog(ref msg)) if msg == "Invalid leader schedule stake or probability parameters"),
+                    "{stake_err:?}"
+                );
+            }
+            for consensus in ["praos", "tpraos", "cpraos"] {
+                let result = calculate_leader_logs(&LeaderlogRequest {
+                    db_path: &db,
+                    byron_genesis: &byron,
+                    shelley_genesis: &shelley,
+                    pool_stake: 1,
+                    active_stake: 100,
+                    d: "1",
+                    extra_entropy: None,
+                    ledger_set: &crate::LedgerSet::Set,
+                    pool_id: "test-pool",
+                    pool_vrf_skey_path: &key,
+                    timezone: "UTC",
+                    consensus,
+                    shelley_transition_epoch: Some(0),
+                    nonce: Some(&nonce),
+                    epoch: Some(2),
+                });
+                assert!(matches!(result, Err(super::Error::Leaderlog(_))));
+                let mut store = SqLiteBlockStore::new(&db).unwrap();
+                assert!(store.get_current_slots(2, "test-pool").is_err());
+            }
+            fs::remove_dir_all(directory).unwrap();
+        });
+    }
+
+    #[test]
+    fn calculate_epoch_nonce_preserves_validation_order_and_derives_nonce() {
+        use super::{
+            calculate_epoch_nonce, calculate_epoch_nonce_with_writer, BlockStore, Error, NonceRequest, RedbBlockStore,
+            SqLiteBlockStore,
+        };
+        use crate::nodeclient::blockstore::tests::header;
+        use pallas_crypto::{
+            hash::Hash,
+            nonce::{generate_epoch_nonce, generate_rolling_nonce},
+        };
+        use std::fs;
+
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(std::io::sink)
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            let directory = std::env::temp_dir().join(format!("cncli-nonce-{}", uuid::Uuid::now_v7()));
+            fs::create_dir(&directory).unwrap();
+            let db = directory.join("chain.db");
+            let byron = directory.join("byron.json");
+            let shelley = directory.join("shelley.json");
+
+            // 1. Common paths checked in order (--db -> --byron-genesis -> --shelley-genesis) before consensus.
+            let base_req = NonceRequest {
+                db_path: &db,
+                byron_genesis: &byron,
+                shelley_genesis: &shelley,
+                extra_entropy: Some("not-hex"),
+                ledger_set: &crate::LedgerSet::Set,
+                shelley_transition_epoch: Some(1),
+                consensus: "invalid",
+                epoch: Some(999),
+            };
+            assert!(
+                matches!(calculate_epoch_nonce(&base_req), Err(Error::Leaderlog(ref msg)) if msg.starts_with("Invalid Path: --db"))
+            );
+            drop(SqLiteBlockStore::new(&db).unwrap());
+            assert!(
+                matches!(calculate_epoch_nonce(&base_req), Err(Error::Leaderlog(ref msg)) if msg.starts_with("Invalid Path: --byron-genesis"))
+            );
+            let write_byron = |start_time: i64, k: u64| {
+                fs::write(
+                    &byron,
+                    serde_json::to_vec(&serde_json::json!({
+                        "startTime": start_time,
+                        "protocolConsts": {"k": k},
+                        "blockVersionData": {"slotDuration": "1000"}
+                    }))
+                    .unwrap(),
+                )
+                .unwrap();
+            };
+            write_byron(Utc::now().timestamp() - 280, 0);
+            assert!(
+                matches!(calculate_epoch_nonce(&base_req), Err(Error::Leaderlog(ref msg)) if msg.starts_with("Invalid Path: --shelley-genesis"))
+            );
+
+            // 2. Consensus checked before genesis nonzero check and extra_entropy hex decode.
+            fs::write(
+                &shelley,
+                r#"{"activeSlotsCoeff":0.5,"networkMagic":42,"slotLength":1,"epochLength":100}"#,
+            )
+            .unwrap();
+            assert!(
+                matches!(calculate_epoch_nonce(&base_req), Err(Error::Leaderlog(ref msg)) if msg == "Invalid Consensus: --consensus invalid")
+            );
+
+            // 3. Genesis nonzero check runs before extra_entropy hex decode.
+            let valid_consensus_req = NonceRequest {
+                consensus: "cpraos",
+                ..base_req
+            };
+            assert!(
+                matches!(calculate_epoch_nonce(&valid_consensus_req), Err(Error::Leaderlog(ref msg)) if msg == "Genesis slot and epoch lengths must be nonzero")
+            );
+
+            // 4. extra_entropy hex decode runs before tip_slot_number == 0 check.
+            write_byron(Utc::now().timestamp() - 280, 1);
+            assert!(matches!(
+                calculate_epoch_nonce(&valid_consensus_req),
+                Err(Error::FromHex(_))
+            ));
+
+            // 5. Empty DB fails with tip_slot_number == 0 before epoch bounds check.
+            let clean_entropy_req = NonceRequest {
+                extra_entropy: None,
+                ..valid_consensus_req
+            };
+            assert!(
+                matches!(calculate_epoch_nonce(&clean_entropy_req), Err(Error::Leaderlog(ref msg)) if msg == "db not fully synced!")
+            );
+
+            // 6. Seed SQLite and Redb stores and verify epoch bounds, freshness, stability window, and derived hex nonces.
+            let genesis_hash = "00".repeat(32);
+            let blocks = [
+                header(1, 9, 1, 0),
+                header(2, 101, 2, 1),
+                header(3, 201, 3, 2),
+                header(4, 203, 4, 3),
+                header(5, 270, 5, 4),
+            ];
+            let rolling =
+                |eta: Hash<32>, block_index: usize| generate_rolling_nonce(eta, &blocks[block_index].eta_vrf_0);
+            let eta_1 = rolling(Hash::from([0; 32]), 0);
+            let eta_2 = rolling(eta_1, 1);
+            let eta_3 = rolling(eta_2, 2);
+            let eta_4 = rolling(eta_3, 3);
+
+            for use_redb in [false, true] {
+                let store_path = directory.join(if use_redb { "nonce.redb" } else { "nonce.sqlite" });
+                {
+                    let mut store: Box<dyn BlockStore + Send> = if use_redb {
+                        Box::new(RedbBlockStore::new(&store_path).unwrap())
+                    } else {
+                        Box::new(SqLiteBlockStore::new(&store_path).unwrap())
+                    };
+                    store.save_block(&blocks, &genesis_hash).unwrap();
+                }
+
+                // Epoch bounds check runs before freshness check even when tip is stale.
+                write_byron(Utc::now().timestamp() - 2000, 1);
+                for invalid_epoch in [1, 100] {
+                    let out_of_bounds = calculate_epoch_nonce(&NonceRequest {
+                        db_path: &store_path,
+                        epoch: Some(invalid_epoch),
+                        ..clean_entropy_req
+                    });
+                    assert!(
+                        matches!(out_of_bounds, Err(Error::Leaderlog(ref msg)) if msg.starts_with("Invalid Epoch: --epoch")),
+                        "{out_of_bounds:?}"
+                    );
+                }
+
+                // Stale tip fails freshness check (> 900s).
+                let stale = calculate_epoch_nonce(&NonceRequest {
+                    db_path: &store_path,
+                    epoch: None,
+                    ..clean_entropy_req
+                });
+                assert!(
+                    matches!(stale, Err(Error::Leaderlog(ref msg)) if msg.starts_with("db not fully synced! system_time:")),
+                    "{stale:?}"
+                );
+
+                // Fresh tip (current_epoch = 3): LedgerSet::Mark (epoch 4) fails stability window + 60s check.
+                write_byron(Utc::now().timestamp() - 280, 1);
+                let unsynced_mark = calculate_epoch_nonce(&NonceRequest {
+                    db_path: &store_path,
+                    ledger_set: &crate::LedgerSet::Mark,
+                    epoch: None,
+                    ..clean_entropy_req
+                });
+                assert!(
+                    matches!(unsynced_mark, Err(Error::Leaderlog(ref msg)) if msg.contains("after slot 362 is sync'd.")),
+                    "{unsynced_mark:?}"
+                );
+
+                // Verify derived nonces across consensus modes (cpraos uses 4k/f => eta_3; praos/tpraos use 3k/f => eta_4)
+                // and with/without extra_entropy.
+                for (consensus, expected_nc) in [("cpraos", eta_3), ("praos", eta_4), ("tpraos", eta_4)] {
+                    for extra_entropy in [None, Some("deadbeef")] {
+                        let req = NonceRequest {
+                            db_path: &store_path,
+                            byron_genesis: &byron,
+                            shelley_genesis: &shelley,
+                            extra_entropy,
+                            ledger_set: &crate::LedgerSet::Set,
+                            shelley_transition_epoch: Some(1),
+                            consensus,
+                            epoch: None,
+                        };
+                        calculate_epoch_nonce(&req).unwrap();
+                        let mut out = Vec::new();
+                        calculate_epoch_nonce_with_writer(&req, &mut out).unwrap();
+                        let entropy_bytes = extra_entropy.map(|s| hex::decode(s).unwrap());
+                        let expected = generate_epoch_nonce(expected_nc, Hash::from([1; 32]), entropy_bytes.as_deref());
+                        assert_eq!(String::from_utf8(out).unwrap(), format!("{}\n", hex::encode(expected)));
+                    }
+                }
+
+                // Verify LedgerSet::Go and explicit --epoch 2 resolve epoch 2 nonce.
+                let expected_epoch_2 = generate_epoch_nonce(eta_2, Hash::from([0; 32]), None);
+                for (ledger_set, epoch) in [(&crate::LedgerSet::Go, None), (&crate::LedgerSet::Set, Some(2))] {
+                    let mut out = Vec::new();
+                    calculate_epoch_nonce_with_writer(
+                        &NonceRequest {
+                            db_path: &store_path,
+                            ledger_set,
+                            epoch,
+                            ..clean_entropy_req
+                        },
+                        &mut out,
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        String::from_utf8(out).unwrap(),
+                        format!("{}\n", hex::encode(expected_epoch_2))
+                    );
+                }
+
+                // Verify CLI Command::Nonce dispatch via crate::start.
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(crate::start(&crate::Command::Nonce {
+                        db: store_path.clone(),
+                        byron_genesis: byron.clone(),
+                        shelley_genesis: shelley.clone(),
+                        extra_entropy: None,
+                        ledger_set: crate::LedgerSet::Set,
+                        shelley_transition_epoch: Some(1),
+                        consensus: "cpraos".to_string(),
+                        epoch: None,
+                    }))
+                    .unwrap();
+            }
+
+            fs::remove_dir_all(directory).unwrap();
+        });
     }
 
     #[test]
