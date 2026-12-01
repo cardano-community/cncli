@@ -224,6 +224,34 @@ EXPECTED="v$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.pac
 test "$TAG" = "$EXPECTED"
 ```
 
+## Release Gate, Ancestry & Provenance Checks
+
+- **GitHub `release` environment**: `jobs.release` runs only on `refs/tags/v*` under `environment: release`, holding `contents: write`, `id-token: write`, and `attestations: write` behind repository maintainer approval and `v*` tag deployment rules.
+- **`develop` ancestry check**: `jobs.release` checks out with `fetch-depth: 0` and requires `git merge-base --is-ancestor HEAD refs/remotes/origin/develop` before signing or publishing.
+- **12 verified release assets**: 5 target archives (`x86_64-unknown-linux-gnu`, `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, `aarch64-apple-darwin`, `x86_64-pc-windows-msvc`), 5 archive `.sha256` sidecars, `cncli-provenance.jsonl`, and `cncli-provenance.jsonl.sha256`.
+- **Pre-publish attestation verification (`gh >= 2.68.0`)**: CI verifies all 5 archives against `dist/cncli-provenance.jsonl` with `--signer-workflow cardano-community/cncli/.github/workflows/ci.yml`, `--source-ref "${GITHUB_REF}"`, and `--deny-self-hosted-runners` (do not combine `--signer-workflow` with `--cert-identity`).
+
+```bash
+git fetch origin --prune --tags
+git merge-base --is-ancestor HEAD refs/remotes/origin/develop
+
+# Verify all 5 release archives against a staged provenance bundle:
+version='6.8.3'
+for archive in \
+  "dist/cncli-${version}-ubuntu22-x86_64-unknown-linux-gnu.tar.gz" \
+  "dist/cncli-${version}-ubuntu22-x86_64-unknown-linux-musl.tar.gz" \
+  "dist/cncli-${version}-ubuntu24-aarch64-unknown-linux-musl.tar.gz" \
+  "dist/cncli-${version}-macos-aarch64-apple-darwin.tar.gz" \
+  "dist/cncli-${version}-windows-x86_64-pc-windows-msvc.zip"; do
+  gh attestation verify "$archive" \
+    --repo cardano-community/cncli \
+    --bundle dist/cncli-provenance.jsonl \
+    --signer-workflow cardano-community/cncli/.github/workflows/ci.yml \
+    --source-ref "refs/tags/v${version}" \
+    --deny-self-hosted-runners
+done
+```
+
 ## Leaderlog CLI Schedule Verifier
 
 `tests/leaderlog_verifier.rs` (`--test leaderlog_verifier`, `harness = false`) verifies `cncli leaderlog` schedules, JSON output contracts, SQLite persistence, and Blake2b-256 slot hashes against the committed node-oracle fixtures in `tests/data/leaderlog/node-schedules.json`.
