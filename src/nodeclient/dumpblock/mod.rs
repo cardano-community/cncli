@@ -10,7 +10,6 @@ use pallas_network::multiplexer::{Bearer, Plexer};
 use std::io;
 use std::net::ToSocketAddrs;
 use std::time::Duration;
-use structopt::StructOpt;
 use thiserror::Error;
 use tracing::debug;
 
@@ -60,17 +59,12 @@ pub enum DumpBlockError {
     UnexpectedAwait,
 }
 
-#[derive(Debug, StructOpt)]
+#[derive(Debug)]
 pub struct Args {
-    #[structopt(long, help = "Slot number of the intersect point")]
     pub intersect_slot: u64,
-    #[structopt(long, help = "Block hash of the intersect point (hex)")]
     pub intersect_hash: String,
-    #[structopt(short, long, help = "cardano-node hostname to connect to")]
     pub host: String,
-    #[structopt(short, long, default_value = "3001", help = "cardano-node port")]
     pub port: u16,
-    #[structopt(long, default_value = "764824073", help = "network magic.")]
     pub network_magic: u64,
 }
 

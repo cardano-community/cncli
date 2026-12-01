@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::str::FromStr;
 use std::string::ParseError;
 
-use structopt::StructOpt;
+use clap::Subcommand;
 
 use crate::nodeclient::dumpblock;
 use crate::nodeclient::sync::pooltool;
@@ -47,7 +47,7 @@ pub fn is_output_error(mut error: &(dyn std::error::Error + 'static)) -> bool {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum LedgerSet {
     Mark,
     Set,
@@ -66,192 +66,168 @@ impl FromStr for LedgerSet {
     }
 }
 
-#[derive(Debug, StructOpt)]
+#[derive(Debug, Subcommand)]
 pub enum Command {
+    #[command(
+        disable_help_flag = true,
+        arg(clap::Arg::new("help").long("help").action(clap::ArgAction::Help).help("Print help"))
+    )]
     Ping {
-        #[structopt(short, long, help = "cardano-node hostname to connect to")]
+        #[arg(short, long, help = "cardano-node hostname to connect to")]
         host: String,
-        #[structopt(short, long, default_value = "3001", help = "cardano-node port")]
+        #[arg(short, long, default_value = "3001", help = "cardano-node port")]
         port: u16,
-        #[structopt(long, default_value = "764824073", help = "network magic.")]
+        #[arg(long, default_value = "764824073", help = "network magic.")]
         network_magic: u64,
-        #[structopt(short, long, default_value = "2", help = "connect timeout in seconds")]
+        #[arg(short, long, default_value = "2", help = "connect timeout in seconds")]
         timeout_seconds: u64,
     },
     Validate {
-        #[structopt(long, help = "full or partial block hash to validate")]
+        #[arg(long, help = "full or partial block hash to validate")]
         hash: String,
-        #[structopt(
-            parse(from_os_str),
-            short,
-            long,
-            default_value = "./cncli.db",
-            help = "sqlite database file"
-        )]
+        #[arg(short, long, default_value = "./cncli.db", help = "sqlite database file")]
         db: PathBuf,
     },
+    #[command(
+        disable_help_flag = true,
+        arg(clap::Arg::new("help").long("help").action(clap::ArgAction::Help).help("Print help"))
+    )]
     DumpBlock {
-        #[structopt(long, help = "Slot number of the intersect point")]
+        #[arg(long, help = "Slot number of the intersect point")]
         intersect_slot: u64,
-        #[structopt(long, help = "Block hash of the intersect point (hex)")]
+        #[arg(long, help = "Block hash of the intersect point (hex)")]
         intersect_hash: String,
-        #[structopt(short, long, help = "cardano-node hostname to connect to")]
+        #[arg(short, long, help = "cardano-node hostname to connect to")]
         host: String,
-        #[structopt(short, long, default_value = "3001", help = "cardano-node port")]
+        #[arg(short, long, default_value = "3001", help = "cardano-node port")]
         port: u16,
-        #[structopt(long, default_value = "764824073", help = "network magic.")]
+        #[arg(long, default_value = "764824073", help = "network magic.")]
         network_magic: u64,
     },
+    #[command(
+        disable_help_flag = true,
+        arg(clap::Arg::new("help").long("help").action(clap::ArgAction::Help).help("Print help"))
+    )]
     Sync {
-        #[structopt(
-            parse(from_os_str),
-            short,
-            long,
-            default_value = "./cncli.db",
-            help = "sqlite database file"
-        )]
+        #[arg(short, long, default_value = "./cncli.db", help = "sqlite database file")]
         db: PathBuf,
-        #[structopt(short, long, help = "cardano-node hostname to connect to")]
+        #[arg(short, long, help = "cardano-node hostname to connect to")]
         host: String,
-        #[structopt(short, long, default_value = "3001", help = "cardano-node port")]
+        #[arg(short, long, default_value = "3001", help = "cardano-node port")]
         port: u16,
-        #[structopt(long, default_value = "764824073", help = "network magic.")]
+        #[arg(long, default_value = "764824073", help = "network magic.")]
         network_magic: u64,
-        #[structopt(long, help = "Exit at 100% sync'd.")]
+        #[arg(long, help = "Exit at 100% sync'd.")]
         no_service: bool,
-        #[structopt(
+        #[arg(
             short,
             long,
             default_value = "1a3be38bcbb7911969283716ad7aa550250226b76a61fc51cc9a9a35d9276d81",
             help = "shelley genesis hash value"
         )]
         shelley_genesis_hash: String,
-        #[structopt(long, help = "Use the redb database instead of sqlite")]
+        #[arg(long, help = "Use the redb database instead of sqlite")]
         use_redb: bool,
     },
     Leaderlog {
-        #[structopt(
-            parse(from_os_str),
-            short,
-            long,
-            default_value = "./cncli.db",
-            help = "sqlite database file"
-        )]
+        #[arg(short, long, default_value = "./cncli.db", help = "sqlite database file")]
         db: PathBuf,
-        #[structopt(parse(from_os_str), long, help = "byron genesis json file")]
+        #[arg(long, help = "byron genesis json file")]
         byron_genesis: PathBuf,
-        #[structopt(parse(from_os_str), long, help = "shelley genesis json file")]
+        #[arg(long, help = "shelley genesis json file")]
         shelley_genesis: PathBuf,
-        #[structopt(long, help = "pool active stake snapshot value in lovelace")]
+        #[arg(long, help = "pool active stake snapshot value in lovelace")]
         pool_stake: u64,
-        #[structopt(long, help = "total active stake snapshot value in lovelace")]
+        #[arg(long, help = "total active stake snapshot value in lovelace")]
         active_stake: u64,
-        #[structopt(
+        #[arg(
             long = "d",
             default_value = "0",
             help = "exact decentralization parameter (decimal, scientific, or integer/integer)"
         )]
         d: String,
-        #[structopt(long, help = "hex string of the extra entropy value")]
+        #[arg(long, help = "hex string of the extra entropy value")]
         extra_entropy: Option<String>,
-        #[structopt(
+        #[arg(
             long,
             default_value = "current",
             help = "Which ledger data to use. prev - previous epoch, current - current epoch, next - future epoch"
         )]
         ledger_set: LedgerSet,
-        #[structopt(long, help = "lower-case hex pool id")]
+        #[arg(long, help = "lower-case hex pool id")]
         pool_id: String,
-        #[structopt(parse(from_os_str), long, help = "pool's vrf.skey file")]
+        #[arg(long, help = "pool's vrf.skey file")]
         pool_vrf_skey: PathBuf,
-        #[structopt(
+        #[arg(
             long = "tz",
             default_value = "America/Los_Angeles",
             help = "TimeZone string from the IANA database - https://en.wikipedia.org/wiki/List_of_tz_database_time_zones"
         )]
         timezone: String,
-        #[structopt(
+        #[arg(
             short,
             long,
             default_value = "cpraos",
             help = "Consensus algorithm - Alonzo and earlier uses tpraos, Babbage uses praos, Conway uses cpraos"
         )]
         consensus: String,
-        #[structopt(
+        #[arg(
             long,
             env = "SHELLEY_TRANS_EPOCH",
             help = "Epoch number where we transition from Byron to Shelley. Omitted means guess based on genesis files"
         )]
         shelley_transition_epoch: Option<u64>,
-        #[structopt(
+        #[arg(
             long,
             help = "Provide a nonce value in lower-case hex instead of calculating from the db"
         )]
         nonce: Option<String>,
-        #[structopt(
+        #[arg(
             long,
             help = "Provide a specific epoch number to calculate for and ignore --ledger-set option"
         )]
         epoch: Option<u64>,
     },
     Sendtip {
-        #[structopt(
-            parse(from_os_str),
+        #[arg(
             long,
             default_value = "./pooltool.json",
             help = "pooltool config file for sending tips"
         )]
         config: PathBuf,
-        #[structopt(
-            parse(from_os_str),
-            long,
-            help = "path to cardano-node executable for gathering version info"
-        )]
+        #[arg(long, help = "path to cardano-node executable for gathering version info")]
         cardano_node: PathBuf,
     },
     Sendslots {
-        #[structopt(
-            parse(from_os_str),
+        #[arg(
             long,
             default_value = "./pooltool.json",
             help = "pooltool config file for sending slots"
         )]
         config: PathBuf,
-        #[structopt(
-            parse(from_os_str),
-            short,
-            long,
-            default_value = "./cncli.db",
-            help = "sqlite database file"
-        )]
+        #[arg(short, long, default_value = "./cncli.db", help = "sqlite database file")]
         db: PathBuf,
-        #[structopt(parse(from_os_str), long, help = "byron genesis json file")]
+        #[arg(long, help = "byron genesis json file")]
         byron_genesis: PathBuf,
-        #[structopt(parse(from_os_str), long, help = "shelley genesis json file")]
+        #[arg(long, help = "shelley genesis json file")]
         shelley_genesis: PathBuf,
-        #[structopt(
+        #[arg(
             long,
             env = "SHELLEY_TRANS_EPOCH",
             help = "Epoch number where we transition from Byron to Shelley. Omitted means guess based on genesis files"
         )]
         shelley_transition_epoch: Option<u64>,
-        #[structopt(long, env = "OVERRIDE_TIME", hide_env_values = true, hidden = true)]
+        #[arg(long, env = "OVERRIDE_TIME", hide_env_values = true, hide = true)]
         override_time: Option<String>,
     },
     Status {
-        #[structopt(
-            parse(from_os_str),
-            short,
-            long,
-            default_value = "./cncli.db",
-            help = "sqlite or redb database file"
-        )]
+        #[arg(short, long, default_value = "./cncli.db", help = "sqlite or redb database file")]
         db: PathBuf,
-        #[structopt(parse(from_os_str), long, help = "byron genesis json file")]
+        #[arg(long, help = "byron genesis json file")]
         byron_genesis: PathBuf,
-        #[structopt(parse(from_os_str), long, help = "shelley genesis json file")]
+        #[arg(long, help = "shelley genesis json file")]
         shelley_genesis: PathBuf,
-        #[structopt(
+        #[arg(
             long,
             env = "SHELLEY_TRANS_EPOCH",
             help = "Epoch number where we transition from Byron to Shelley. Omitted means guess based on genesis files"
@@ -259,112 +235,106 @@ pub enum Command {
         shelley_transition_epoch: Option<u64>,
     },
     Nonce {
-        #[structopt(
-            parse(from_os_str),
-            short,
-            long,
-            default_value = "./cncli.db",
-            help = "sqlite or redb database file"
-        )]
+        #[arg(short, long, default_value = "./cncli.db", help = "sqlite or redb database file")]
         db: PathBuf,
-        #[structopt(parse(from_os_str), long, help = "byron genesis json file")]
+        #[arg(long, help = "byron genesis json file")]
         byron_genesis: PathBuf,
-        #[structopt(parse(from_os_str), long, help = "shelley genesis json file")]
+        #[arg(long, help = "shelley genesis json file")]
         shelley_genesis: PathBuf,
-        #[structopt(long, help = "hex string of the extra entropy value")]
+        #[arg(long, help = "hex string of the extra entropy value")]
         extra_entropy: Option<String>,
-        #[structopt(
+        #[arg(
             long,
             default_value = "current",
             help = "Which ledger data to use. prev - previous epoch, current - current epoch, next - future epoch"
         )]
         ledger_set: LedgerSet,
-        #[structopt(
+        #[arg(
             long,
             env = "SHELLEY_TRANS_EPOCH",
             help = "Epoch number where we transition from Byron to Shelley. Omitted means guess based on genesis files"
         )]
         shelley_transition_epoch: Option<u64>,
-        #[structopt(
+        #[arg(
             short,
             long,
             default_value = "cpraos",
             help = "Consensus algorithm - Alonzo and earlier uses tpraos, Babbage uses praos, Conway uses cpraos"
         )]
         consensus: String,
-        #[structopt(
+        #[arg(
             long,
             help = "Provide a specific epoch number to calculate for and ignore --ledger-set option"
         )]
         epoch: Option<u64>,
     },
     Challenge {
-        #[structopt(long, help = "validating domain e.g. pooltool.io")]
+        #[arg(long, help = "validating domain e.g. pooltool.io")]
         domain: String,
     },
     Sign {
-        #[structopt(parse(from_os_str), long, help = "pool's vrf.skey file")]
+        #[arg(long, help = "pool's vrf.skey file")]
         pool_vrf_skey: PathBuf,
-        #[structopt(long, help = "validating domain e.g. pooltool.io")]
+        #[arg(long, help = "validating domain e.g. pooltool.io")]
         domain: String,
-        #[structopt(long, help = "nonce value in lower-case hex")]
+        #[arg(long, help = "nonce value in lower-case hex")]
         nonce: String,
     },
     Verify {
-        #[structopt(parse(from_os_str), long, help = "pool's vrf.vkey file")]
+        #[arg(long, help = "pool's vrf.vkey file")]
         pool_vrf_vkey: PathBuf,
-        #[structopt(
+        #[arg(
             long,
             help = "pool's vrf hash in hex retrieved from 'cardano-cli query pool-params...'"
         )]
         pool_vrf_vkey_hash: String,
-        #[structopt(long, help = "validating domain e.g. pooltool.io")]
+        #[arg(long, help = "validating domain e.g. pooltool.io")]
         domain: String,
-        #[structopt(long, help = "nonce value in lower-case hex")]
+        #[arg(long, help = "nonce value in lower-case hex")]
         nonce: String,
-        #[structopt(long, help = "signature to verify in hex")]
+        #[arg(long, help = "signature to verify in hex")]
         signature: String,
     },
     Snapshot {
-        #[structopt(parse(from_os_str), long, help = "cardano-node socket path")]
+        #[arg(long, help = "cardano-node socket path")]
         socket_path: PathBuf,
-        #[structopt(long, default_value = "764824073", help = "network magic.")]
+        #[arg(long, default_value = "764824073", help = "network magic.")]
         network_magic: u64,
-        #[structopt(long, default_value = "mark", help = "Snapshot name to retrieve (mark, set, go)")]
+        #[arg(long, default_value = "mark", help = "Snapshot name to retrieve (mark, set, go)")]
         name: String,
-        #[structopt(
+        #[arg(
             long,
             default_value = "1",
             help = "The network identifier, (1 for mainnet, 0 for testnet)"
         )]
         network_id: u8,
-        #[structopt(
+        #[arg(
             long,
             default_value = "stake",
             help = "The prefix for stake addresses, (stake for mainnet, stake_test for testnet)"
         )]
         stake_prefix: String,
-        #[structopt(long, default_value = "mark.csv", help = "The name of the output file (CSV format)")]
+        #[arg(long, default_value = "mark.csv", help = "The name of the output file (CSV format)")]
         output_file: String,
     },
     PoolStake {
-        #[structopt(parse(from_os_str), long, help = "cardano-node socket path")]
+        #[arg(long, help = "cardano-node socket path")]
         socket_path: PathBuf,
-        #[structopt(long, default_value = "764824073", help = "network magic.")]
+        #[arg(long, default_value = "764824073", help = "network magic.")]
         network_magic: u64,
-        #[structopt(
+        #[arg(
             long,
             default_value = "mark",
             help = "PoolStake snapshot name to retrieve (mark, set, go)"
         )]
         name: String,
-        #[structopt(
+        #[arg(
             long,
             default_value = "1",
             help = "The network identifier, (1 for mainnet, 0 for testnet)"
         )]
         network_id: u8,
-        #[structopt(long, default_value = "mark.csv", help = "The name of the output file (CSV format)")]
+        #[arg(long, default_value = "mark.csv", help = "The name of the output file (CSV format)")]
         output_file: String,
     },
 }
@@ -581,4 +551,207 @@ pub async fn start(cmd: &Command) -> Result<(), Box<dyn std::error::Error + Send
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsStr;
+    use std::path::PathBuf;
+
+    use clap::{error::ErrorKind, CommandFactory, Parser};
+
+    use super::{Command, LedgerSet};
+
+    #[derive(Debug, Parser)]
+    #[command(name = "cncli")]
+    struct TestCli {
+        #[command(subcommand)]
+        cmd: Command,
+    }
+
+    #[test]
+    fn subcommands_preserve_names_short_flags_defaults_and_help() {
+        let root = TestCli::command();
+        root.clone().debug_assert();
+
+        let subcommand_names: Vec<&str> = root.get_subcommands().map(|sub| sub.get_name()).collect();
+        assert_eq!(
+            subcommand_names,
+            vec![
+                "ping",
+                "validate",
+                "dump-block",
+                "sync",
+                "leaderlog",
+                "sendtip",
+                "sendslots",
+                "status",
+                "nonce",
+                "challenge",
+                "sign",
+                "verify",
+                "snapshot",
+                "pool-stake",
+            ]
+        );
+
+        for sub in ["ping", "dump-block", "sync"] {
+            let err = TestCli::try_parse_from(["cncli", sub, "--help"]).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::DisplayHelp);
+        }
+
+        let parsed = TestCli::try_parse_from(["cncli", "ping", "-h", "127.0.0.1"]).unwrap();
+        match parsed.cmd {
+            Command::Ping {
+                host,
+                port,
+                network_magic,
+                timeout_seconds,
+            } => {
+                assert_eq!(host, "127.0.0.1");
+                assert_eq!(port, 3001);
+                assert_eq!(network_magic, 764824073);
+                assert_eq!(timeout_seconds, 2);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let parsed = TestCli::try_parse_from([
+            "cncli",
+            "dump-block",
+            "--intersect-slot",
+            "42",
+            "--intersect-hash",
+            "abcd",
+            "-h",
+            "127.0.0.1",
+            "-p",
+            "3002",
+        ])
+        .unwrap();
+        match parsed.cmd {
+            Command::DumpBlock {
+                intersect_slot,
+                intersect_hash,
+                host,
+                port,
+                network_magic,
+            } => {
+                assert_eq!(intersect_slot, 42);
+                assert_eq!(intersect_hash, "abcd");
+                assert_eq!(host, "127.0.0.1");
+                assert_eq!(port, 3002);
+                assert_eq!(network_magic, 764824073);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let parsed = TestCli::try_parse_from([
+            "cncli",
+            "sync",
+            "-d",
+            "/tmp/custom.db",
+            "-h",
+            "127.0.0.1",
+            "-p",
+            "3003",
+            "-s",
+            "deadbeef",
+            "--no-service",
+            "--use-redb",
+        ])
+        .unwrap();
+        match parsed.cmd {
+            Command::Sync {
+                db,
+                host,
+                port,
+                network_magic,
+                no_service,
+                shelley_genesis_hash,
+                use_redb,
+            } => {
+                assert_eq!(db, PathBuf::from("/tmp/custom.db"));
+                assert_eq!(host, "127.0.0.1");
+                assert_eq!(port, 3003);
+                assert_eq!(network_magic, 764824073);
+                assert!(no_service);
+                assert_eq!(shelley_genesis_hash, "deadbeef");
+                assert!(use_redb);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn leaderlog_ledger_set_and_env_metadata_match_contract() {
+        for (input, expected_discriminant) in [
+            ("next", std::mem::discriminant(&LedgerSet::Mark)),
+            ("current", std::mem::discriminant(&LedgerSet::Set)),
+            ("prev", std::mem::discriminant(&LedgerSet::Go)),
+            ("fallback", std::mem::discriminant(&LedgerSet::Set)),
+        ] {
+            let parsed = TestCli::try_parse_from([
+                "cncli",
+                "leaderlog",
+                "-d",
+                "chain.db",
+                "--byron-genesis",
+                "byron.json",
+                "--shelley-genesis",
+                "shelley.json",
+                "--pool-stake",
+                "10",
+                "--active-stake",
+                "100",
+                "--d",
+                "0.5",
+                "--ledger-set",
+                input,
+                "--pool-id",
+                "pool1",
+                "--pool-vrf-skey",
+                "vrf.skey",
+                "-c",
+                "praos",
+            ])
+            .unwrap();
+            match parsed.cmd {
+                Command::Leaderlog {
+                    db,
+                    d,
+                    ledger_set,
+                    timezone,
+                    consensus,
+                    ..
+                } => {
+                    assert_eq!(db, PathBuf::from("chain.db"));
+                    assert_eq!(d, "0.5");
+                    assert_eq!(std::mem::discriminant(&ledger_set), expected_discriminant);
+                    assert_eq!(timezone, "America/Los_Angeles");
+                    assert_eq!(consensus, "praos");
+                }
+                other => panic!("unexpected command: {other:?}"),
+            }
+        }
+
+        let root = TestCli::command();
+        for sub_name in ["leaderlog", "sendslots", "status", "nonce"] {
+            let sub = root.find_subcommand(sub_name).unwrap();
+            let arg = sub
+                .get_arguments()
+                .find(|arg| arg.get_long() == Some("shelley-transition-epoch"))
+                .unwrap();
+            assert_eq!(arg.get_env(), Some(OsStr::new("SHELLEY_TRANS_EPOCH")));
+        }
+
+        let sendslots = root.find_subcommand("sendslots").unwrap();
+        let override_arg = sendslots
+            .get_arguments()
+            .find(|arg| arg.get_long() == Some("override-time"))
+            .unwrap();
+        assert_eq!(override_arg.get_env(), Some(OsStr::new("OVERRIDE_TIME")));
+        assert!(override_arg.is_hide_set());
+        assert!(override_arg.is_hide_env_values_set());
+    }
 }
