@@ -12,7 +12,7 @@ All Pallas dependencies are pinned to upstream commit
 [`d1dfe10e2bac83c7d3b5371a72814354a5acd1ba`](https://github.com/txpipe/pallas/commit/d1dfe10e2bac83c7d3b5371a72814354a5acd1ba)
 for the Cardano-node fixed-point arithmetic fix, pending a release containing it.
 Cargo resolves both direct and transitive Pallas crates from this exact revision;
-no sibling Pallas checkout is required. CNCLI pins stable Rust 1.98.1;
+no sibling Pallas checkout is required. CNCLI pins stable Rust 1.100.1;
 Pallas retains its own toolchain and MSRV policy.
 
 
@@ -71,11 +71,11 @@ reciprocal at the inclusive VRF bound.
 ```bash
 cabal build --project-file=tests/reference/leaderlog/cabal.project exe:jormanager-leaderlog-oracle
 ORACLE=$(cabal list-bin --project-file=tests/reference/leaderlog/cabal.project exe:jormanager-leaderlog-oracle)
-cargo +1.98.1 build --release --locked
+cargo build --release --locked
 python3 tests/reference/leaderlog/verify.py --check \
   --ledger-source /path/to/pinned/cardano-ledger --oracle "$ORACLE" \
   --cncli target/x86_64-unknown-linux-gnu/release/cncli
-NODE_ORACLE="$ORACLE" cargo +1.98.1 test --release --lib live_node_differential -- --ignored
+NODE_ORACLE="$ORACLE" cargo test --release --lib live_node_differential -- --ignored
 ```
 
 The verifier checks every assigned slot, emitted JSON, SQLite slot list and Blake2b hash

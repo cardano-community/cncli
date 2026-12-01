@@ -22,16 +22,106 @@ jobs:
       - name: Checkout sources
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
+      - name: Read pinned toolchain
+        id: toolchain
+        shell: bash
+        run: |
+          section_re='^\[([^]]+)\][[:space:]]*(#.*)?$'
+          channel_dq_re='^channel[[:space:]]*=[[:space:]]*"([^"]*)"[[:space:]]*(#.*)?$'
+          channel_sq_re="^channel[[:space:]]*=[[:space:]]*'([^']*)'[[:space:]]*(#.*)?$"
+          semver_re='^[0-9]+\.[0-9]+\.[0-9]+$'
+          in_toolchain=0
+          channel=""
+          while IFS= read -r line || [[ -n "$line" ]]; do
+            line="${line//$'\r'/}"
+            trimmed="${line#"${line%%[![:space:]]*}"}"
+            if [[ -z "$trimmed" || "$trimmed" == \#* ]]; then
+              continue
+            fi
+            if [[ "$trimmed" =~ $section_re ]]; then
+              if [[ "${BASH_REMATCH[1]}" == "toolchain" ]]; then
+                in_toolchain=1
+              else
+                in_toolchain=0
+              fi
+              continue
+            fi
+            if (( in_toolchain )) && { [[ "$trimmed" =~ $channel_dq_re ]] || [[ "$trimmed" =~ $channel_sq_re ]]; }; then
+              if [[ -n "$channel" ]]; then
+                echo "Duplicate toolchain.channel in rust-toolchain.toml" >&2
+                exit 1
+              fi
+              channel="${BASH_REMATCH[1]}"
+            elif (( in_toolchain )) && [[ "$trimmed" =~ ^channel([[:space:]]|=|$) ]]; then
+              echo "Malformed toolchain.channel in rust-toolchain.toml: $trimmed" >&2
+              exit 1
+            fi
+          done < rust-toolchain.toml
+          if [[ ! "$channel" =~ $semver_re ]]; then
+            echo "Expected MAJOR.MINOR.PATCH toolchain.channel in rust-toolchain.toml, got: '$channel'" >&2
+            exit 1
+          fi
+          printf 'channel=%s\n' "$channel" >> "$GITHUB_OUTPUT"
+
       - name: Install pinned stable toolchain
         uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # stable action
         with:
-          toolchain: 1.98.1
+          toolchain: ${{ steps.toolchain.outputs.channel }}
           targets: ${{ matrix.job.target }}
           components: rustfmt, clippy
+
+      - name: Verify active host toolchain
+        shell: bash
+        env:
+          EXPECTED_CHANNEL: ${{ steps.toolchain.outputs.channel }}
+          TARGET: ${{ matrix.job.target }}
+        run: |
+          actual_rustc="$(unset RUSTUP_TOOLCHAIN && rustc -V | tr -d '\r')"
+          if [[ "$actual_rustc" != "rustc ${EXPECTED_CHANNEL} "* ]]; then
+            echo "Expected host rustc ${EXPECTED_CHANNEL}, got: ${actual_rustc}" >&2
+            exit 1
+          fi
+          if [[ "$TARGET" == *-pc-windows-* ]]; then PYTHON=python; else PYTHON=python3; fi
+          rust_version="$(unset RUSTUP_TOOLCHAIN && "$PYTHON" -c 'import json,subprocess; m=json.loads(subprocess.check_output(["cargo","metadata","--locked","--no-deps","--format-version","1"])); p=next(p for p in m["packages"] if p["name"]=="cncli"); print(p.get("rust_version") or "")' | tr -d '\r')"
+          if [[ "$rust_version" != "$EXPECTED_CHANNEL" ]]; then
+            echo "Expected Cargo.toml rust-version ${EXPECTED_CHANNEL}, got: ${rust_version}" >&2
+            exit 1
+          fi
 
       - name: Install cross
         if: ${{ matrix.job.use-cross }}
         run: cargo install cross --version 0.2.5 --locked
+
+      - name: Verify cross toolchain
+        if: ${{ matrix.job.use-cross }}
+        shell: bash
+        env:
+          EXPECTED_CHANNEL: ${{ steps.toolchain.outputs.channel }}
+          TARGET: ${{ matrix.job.target }}
+        run: |
+          cross_rustc="$(unset RUSTUP_TOOLCHAIN && cross rustc --locked --release --lib --target "$TARGET" -- -vV)"
+          cross_rustc="${cross_rustc//$'\r'/}"
+          found_rustc=0
+          found_release=0
+          while IFS= read -r line || [[ -n "$line" ]]; do
+            if [[ "$line" == "rustc "* ]]; then
+              if [[ "$line" != "rustc ${EXPECTED_CHANNEL} "* ]]; then
+                echo "Expected cross rustc ${EXPECTED_CHANNEL}, got: ${cross_rustc}" >&2
+                exit 1
+              fi
+              found_rustc=1
+            elif [[ "$line" == "release: "* ]]; then
+              if [[ "$line" != "release: ${EXPECTED_CHANNEL}" ]]; then
+                echo "Expected cross rustc release ${EXPECTED_CHANNEL}, got: ${cross_rustc}" >&2
+                exit 1
+              fi
+              found_release=1
+            fi
+          done <<< "$cross_rustc"
+          if (( !found_rustc || !found_release )); then
+            echo "Expected cross rustc ${EXPECTED_CHANNEL}, got: ${cross_rustc}" >&2
+            exit 1
+          fi
 
       - name: Run cargo check
         if: ${{ matrix.job.target == 'x86_64-unknown-linux-gnu' }}
@@ -86,9 +176,14 @@ jobs:
         env:
           TARGET: ${{ matrix.job.target }}
           LABEL: ${{ matrix.job.label }}
+          EXPECTED_CHANNEL: ${{ steps.toolchain.outputs.channel }}
         run: |
           if [[ "$TARGET" == *-pc-windows-* ]]; then PYTHON=python; else PYTHON=python3; fi
-          IFS=$' \t\r' read -r PROJECT_NAME PROJECT_VERSION < <("$PYTHON" -c 'import json,subprocess; m=json.loads(subprocess.check_output(["cargo","metadata","--locked","--no-deps","--format-version","1"])); p=next(p for p in m["packages"] if p["name"]=="cncli"); print(p["name"],p["version"])')
+          IFS=$' \t\r' read -r PROJECT_NAME PROJECT_VERSION PROJECT_RUST_VERSION < <("$PYTHON" -c 'import json,subprocess; m=json.loads(subprocess.check_output(["cargo","metadata","--locked","--no-deps","--format-version","1"])); p=next(p for p in m["packages"] if p["name"]=="cncli"); print(p["name"],p["version"],p.get("rust_version") or "")')
+          if [[ "$PROJECT_RUST_VERSION" != "$EXPECTED_CHANNEL" ]]; then
+            echo "Expected cncli rust_version ${EXPECTED_CHANNEL}, got: ${PROJECT_RUST_VERSION}" >&2
+            exit 1
+          fi
           if [[ "$TARGET" == *-pc-windows-* ]]; then PKG_SUFFIX=".zip"; else PKG_SUFFIX=".tar.gz"; fi
           PKG_NAME="${PROJECT_NAME}-${PROJECT_VERSION}-${LABEL}-${TARGET}${PKG_SUFFIX}"
           if [[ "$TARGET" == *-pc-windows-* ]]; then
@@ -130,10 +225,67 @@ jobs:
       - name: Checkout sources
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
+      - name: Read pinned toolchain
+        id: toolchain
+        shell: bash
+        run: |
+          section_re='^\[([^]]+)\][[:space:]]*(#.*)?$'
+          channel_dq_re='^channel[[:space:]]*=[[:space:]]*"([^"]*)"[[:space:]]*(#.*)?$'
+          channel_sq_re="^channel[[:space:]]*=[[:space:]]*'([^']*)'[[:space:]]*(#.*)?$"
+          semver_re='^[0-9]+\.[0-9]+\.[0-9]+$'
+          in_toolchain=0
+          channel=""
+          while IFS= read -r line || [[ -n "$line" ]]; do
+            line="${line//$'\r'/}"
+            trimmed="${line#"${line%%[![:space:]]*}"}"
+            if [[ -z "$trimmed" || "$trimmed" == \#* ]]; then
+              continue
+            fi
+            if [[ "$trimmed" =~ $section_re ]]; then
+              if [[ "${BASH_REMATCH[1]}" == "toolchain" ]]; then
+                in_toolchain=1
+              else
+                in_toolchain=0
+              fi
+              continue
+            fi
+            if (( in_toolchain )) && { [[ "$trimmed" =~ $channel_dq_re ]] || [[ "$trimmed" =~ $channel_sq_re ]]; }; then
+              if [[ -n "$channel" ]]; then
+                echo "Duplicate toolchain.channel in rust-toolchain.toml" >&2
+                exit 1
+              fi
+              channel="${BASH_REMATCH[1]}"
+            elif (( in_toolchain )) && [[ "$trimmed" =~ ^channel([[:space:]]|=|$) ]]; then
+              echo "Malformed toolchain.channel in rust-toolchain.toml: $trimmed" >&2
+              exit 1
+            fi
+          done < rust-toolchain.toml
+          if [[ ! "$channel" =~ $semver_re ]]; then
+            echo "Expected MAJOR.MINOR.PATCH toolchain.channel in rust-toolchain.toml, got: '$channel'" >&2
+            exit 1
+          fi
+          printf 'channel=%s\n' "$channel" >> "$GITHUB_OUTPUT"
+
       - name: Install pinned stable toolchain
         uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # stable action
         with:
-          toolchain: 1.98.1
+          toolchain: ${{ steps.toolchain.outputs.channel }}
+
+      - name: Verify active host toolchain
+        shell: bash
+        env:
+          EXPECTED_CHANNEL: ${{ steps.toolchain.outputs.channel }}
+        run: |
+          actual_rustc="$(unset RUSTUP_TOOLCHAIN && rustc -V | tr -d '\r')"
+          if [[ "$actual_rustc" != "rustc ${EXPECTED_CHANNEL} "* ]]; then
+            echo "Expected host rustc ${EXPECTED_CHANNEL}, got: ${actual_rustc}" >&2
+            exit 1
+          fi
+          rust_version="$(unset RUSTUP_TOOLCHAIN && python3 -c 'import json,subprocess; m=json.loads(subprocess.check_output(["cargo","metadata","--locked","--no-deps","--format-version","1"])); p=next(p for p in m["packages"] if p["name"]=="cncli"); print(p.get("rust_version") or "")' | tr -d '\r')"
+          if [[ "$rust_version" != "$EXPECTED_CHANNEL" ]]; then
+            echo "Expected Cargo.toml rust-version ${EXPECTED_CHANNEL}, got: ${rust_version}" >&2
+            exit 1
+          fi
 
       - name: Download all target artifacts
         uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
@@ -144,11 +296,16 @@ jobs:
       - name: Verify complete artifact set and checksums
         id: verified
         shell: bash
+        env:
+          EXPECTED_CHANNEL: ${{ steps.toolchain.outputs.channel }}
         run: |
           python3 - <<'PY'
           import hashlib, json, os, pathlib, subprocess
           metadata = json.loads(subprocess.check_output(["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"]))
           package = next(p for p in metadata["packages"] if p["name"] == "cncli")
+          expected_channel = os.environ["EXPECTED_CHANNEL"]
+          if package.get("rust_version") != expected_channel:
+              raise SystemExit(f'Unexpected cncli rust_version: expected {expected_channel!r}, got {package.get("rust_version")!r}')
           targets = [
               ("ubuntu22", "x86_64-unknown-linux-gnu", ".tar.gz"),
               ("ubuntu22", "x86_64-unknown-linux-musl", ".tar.gz"),
