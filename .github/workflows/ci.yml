@@ -7,6 +7,39 @@ permissions:
   contents: read
 
 jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Run shellcheck
+        shell: bash
+        run: |
+          ARCHIVE="$RUNNER_TEMP/shellcheck-v0.11.0.linux.x86_64.tar.xz"
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o "$ARCHIVE" \
+            https://github.com/koalaman/shellcheck/releases/download/v0.11.0/shellcheck-v0.11.0.linux.x86_64.tar.xz
+          echo "8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198  $ARCHIVE" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/lint-bin"
+          tar -xJf "$ARCHIVE" -C "$RUNNER_TEMP/lint-bin" --strip-components=1 shellcheck-v0.11.0/shellcheck
+          echo "$RUNNER_TEMP/lint-bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/lint-bin/shellcheck" --version
+          "$RUNNER_TEMP/lint-bin/shellcheck" scripts/*.sh
+
+      - name: Run actionlint
+        shell: bash
+        run: |
+          ARCHIVE="$RUNNER_TEMP/actionlint_1.7.12_linux_amd64.tar.gz"
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o "$ARCHIVE" \
+            https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $ARCHIVE" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/lint-bin"
+          tar -xzf "$ARCHIVE" -C "$RUNNER_TEMP/lint-bin" actionlint
+          command -v shellcheck
+          "$RUNNER_TEMP/lint-bin/actionlint" -version
+          "$RUNNER_TEMP/lint-bin/actionlint" .github/workflows/ci.yml
+
   build:
     name: Build
     strategy:
@@ -217,11 +250,11 @@ jobs:
 
       - name: Run cargo clippy (cross)
         if: ${{ matrix.job.use-cross }}
-        run: cross clippy --locked --release --target ${{ matrix.job.target }} -- -D warnings
+        run: cross clippy --locked --release --all-targets --target ${{ matrix.job.target }} -- -D warnings
 
       - name: Run cargo clippy
         if: ${{ !matrix.job.use-cross }}
-        run: cargo clippy --locked --release --target ${{ matrix.job.target }} -- -D warnings
+        run: cargo clippy --locked --release --all-targets --target ${{ matrix.job.target }} -- -D warnings
 
       - name: Run cargo test (cross)
         if: ${{ matrix.job.use-cross }}
@@ -350,7 +383,7 @@ jobs:
   release:
     name: Publish verified release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: build
+    needs: [lint, build]
     runs-on: ubuntu-22.04
     permissions:
       contents: write

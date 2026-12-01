@@ -99,6 +99,25 @@ target/release/cncli --help
 
 The repository currently tracks zero Git submodules (`.gitmodules` is absent and `git ls-files --stage` contains zero mode-`160000` gitlinks). CI enforces consistency between `.gitmodules` and mode-`160000` index entries on every run.
 
+## Static Linters (Shell & Workflows)
+
+CI runs a parallel `lint` job pinning:
+
+- **ShellCheck**: `v0.11.0`
+- **actionlint**: `v1.7.12` (run with `shellcheck` on `PATH` so embedded workflow `run:` scripts are checked)
+
+```bash
+shellcheck scripts/*.sh
+actionlint .github/workflows/ci.yml
+```
+
+### Lint Guardrails
+
+- All linters run in strict mode and fail CI on any non-zero exit code; Clippy runs with `--all-targets -- -D warnings` across every build target.
+- Fix root causes instead of adding `# shellcheck disable=...` directives or `#[allow(...)]` attributes to suppress warnings.
+- Pin third-party GitHub Actions by full 40-character commit SHA and verify SHA-256 digests for downloaded archives in workflows.
+- Preserve existing external configuration variable names in `scripts/cncli-leaderlog.sh` (such as `saveToPostgres` and `useScriptLogging`) for compatibility with deployed `/etc/cncli/leaderlog.env` files.
+
 ## Binary `--version` and Git Reference Parity
 
 `src/main.rs` formats `cncli --version` via `built_info::version()` as:
