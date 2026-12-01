@@ -638,6 +638,7 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [lint, build]
     runs-on: ubuntu-22.04
+    environment: release
     permissions:
       contents: write
       id-token: write
@@ -645,6 +646,16 @@ jobs:
     steps:
       - name: Checkout sources
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+
+      - name: Verify release tag is an ancestor of develop
+        shell: bash
+        run: |
+          if ! git merge-base --is-ancestor HEAD refs/remotes/origin/develop; then
+            echo "::error::Release ref ${GITHUB_REF} ($(git rev-parse HEAD)) is not an ancestor of refs/remotes/origin/develop" >&2
+            exit 1
+          fi
 
       - name: Read pinned toolchain
         id: toolchain
@@ -994,11 +1005,43 @@ jobs:
           subject-path: ${{ steps.verified.outputs.archives }}
 
       - name: Retain actual provenance bundle
+        shell: bash
         env:
           BUNDLE_PATH: ${{ steps.provenance.outputs.bundle-path }}
         run: |
           test -n "$BUNDLE_PATH" && test -s "$BUNDLE_PATH"
           cp -- "$BUNDLE_PATH" dist/cncli-provenance.jsonl
+          (
+            cd dist
+            sha256sum cncli-provenance.jsonl > cncli-provenance.jsonl.sha256
+            sha256sum --check cncli-provenance.jsonl.sha256
+          )
+
+      - name: Verify provenance bundle for all archives
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARCHIVES: ${{ steps.verified.outputs.archives }}
+        run: |
+          count=0
+          while IFS= read -r archive; do
+            archive="${archive%$'\r'}"
+            if [[ -z "$archive" ]]; then
+              continue
+            fi
+            test -f "$archive"
+            gh attestation verify "$archive" \
+              --repo cardano-community/cncli \
+              --bundle dist/cncli-provenance.jsonl \
+              --signer-workflow cardano-community/cncli/.github/workflows/ci.yml \
+              --source-ref "${GITHUB_REF}" \
+              --deny-self-hosted-runners
+            count=$((count + 1))
+          done <<< "$ARCHIVES"
+          if [[ "$count" -ne 5 ]]; then
+            echo "::error::Expected to verify 5 archives, verified ${count}" >&2
+            exit 1
+          fi
 
       - name: Upload verified release set
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7

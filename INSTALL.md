@@ -6,7 +6,7 @@ You can install CNCLI using either the release binaries or compiling the Rust co
 
 ### Install the binary release
 
-Choose an explicit reviewed release version and matching Linux archive (`cncli-${version}-${label}-${target}.tar.gz`) from [releases](https://github.com/cardano-community/cncli/releases): `label=ubuntu22` with `target=x86_64-unknown-linux-gnu` or static `target=x86_64-unknown-linux-musl`, or `label=ubuntu24` with static `target=aarch64-unknown-linux-musl` (macOS `macos` / `aarch64-apple-darwin` `.tar.gz` and Windows `windows` / `x86_64-pc-windows-msvc` `.zip` archives are also published). Static `musl` archives run across Linux distributions—including NixOS and Alpine—without glibc version dependencies or dynamic loader patching. Do not extract a download directly into `/usr/local/bin`. Install `gh` and authenticate as needed for attestation verification.
+Choose an explicit reviewed release version and matching Linux archive (`cncli-${version}-${label}-${target}.tar.gz`) from [releases](https://github.com/cardano-community/cncli/releases): `label=ubuntu22` with `target=x86_64-unknown-linux-gnu` or static `target=x86_64-unknown-linux-musl`, or `label=ubuntu24` with static `target=aarch64-unknown-linux-musl` (macOS `macos` / `aarch64-apple-darwin` `.tar.gz` and Windows `windows` / `x86_64-pc-windows-msvc` `.zip` archives are also published). Static `musl` archives run across Linux distributions—including NixOS and Alpine—without glibc version dependencies or dynamic loader patching. Do not extract a download directly into `/usr/local/bin`. Install GitHub CLI `gh >= 2.68.0` so `--bundle` verifies the downloaded provenance bundle locally without API authentication checks (authenticate `gh` if omitting `--bundle` for live API repository-rename checks). Do not combine `--signer-workflow` with `--cert-identity`, as `gh attestation verify` treats those flags as mutually exclusive.
 
 ```bash
 set -euo pipefail
@@ -18,8 +18,16 @@ stage=$(mktemp -d)
 cd "$stage"
 curl --fail --location --remote-name "https://github.com/cardano-community/cncli/releases/download/v${version}/${archive}"
 curl --fail --location --remote-name "https://github.com/cardano-community/cncli/releases/download/v${version}/${archive}.sha256"
+curl --fail --location --remote-name "https://github.com/cardano-community/cncli/releases/download/v${version}/cncli-provenance.jsonl"
+curl --fail --location --remote-name "https://github.com/cardano-community/cncli/releases/download/v${version}/cncli-provenance.jsonl.sha256"
 sha256sum --check "${archive}.sha256"
-gh attestation verify "$archive" --repo cardano-community/cncli
+sha256sum --check cncli-provenance.jsonl.sha256
+gh attestation verify "$archive" \
+  --repo cardano-community/cncli \
+  --bundle cncli-provenance.jsonl \
+  --signer-workflow cardano-community/cncli/.github/workflows/ci.yml \
+  --source-ref "refs/tags/v${version}" \
+  --deny-self-hosted-runners
 mkdir unpacked
 tar xzf "$archive" -C unpacked
 test -s ./unpacked/LICENSE
@@ -56,7 +64,7 @@ sudo systemctl start cncli-sync.service cncli-sendtip.service
 
 After the initial migration completes and sync catches up, require a successful `cncli status` with your database/genesis arguments before running `sudo systemctl start cncli-leaderlog.timer`.
 
-For a first install, create the units below before starting them; omit the stop step if they do not exist. Opening the database can automatically migrate it; restoring a backup is a separate operator action. A verified attestation identifies build provenance, not source correctness or bit-reproducibility. Older releases without attestations or bundled `LICENSE` and `scripts/` do not satisfy this staged verification procedure.
+For a first install, create the units below before starting them; omit the stop step if they do not exist. Opening the database can automatically migrate it; restoring a backup is a separate operator action. A verified attestation identifies build provenance, not source correctness or bit-reproducibility. Releases published under the `release` deployment environment record `internalParameters.github.environment` (`release`), Fulcio OID `1.3.6.1.4.1.57264.1.23` (`release`), and OIDC `sub` claim `repo:cardano-community/cncli:environment:release`. Older releases without attestations or bundled `LICENSE` and `scripts/` do not satisfy this staged verification procedure, and pre-environment-gate releases such as the [`v6.8.3` bundle](https://github.com/cardano-community/cncli/releases/download/v6.8.3/cncli-provenance.jsonl) omit `cncli-provenance.jsonl.sha256` and environment OIDs.
 
 ### Storage schema upgrades
 
