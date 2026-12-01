@@ -3,7 +3,6 @@ use crate::nodeclient::blockstore::redb::{is_redb_database, RedbBlockStore};
 use crate::nodeclient::blockstore::sqlite::SqLiteBlockStore;
 use crate::nodeclient::blockstore::BlockStore;
 use crate::nodeclient::leaderlog::deserialize::cbor_hex;
-use crate::nodeclient::leaderlog::ledgerstate::calculate_ledger_state_sigma_d_and_extra_entropy;
 use crate::nodeclient::sync::pooltool::PooltoolConfig;
 use crate::LedgerSet;
 use chrono::{DateTime, NaiveDateTime, TimeDelta, TimeZone, Utc};
@@ -26,7 +25,6 @@ use tracing::{debug, error, info};
 
 mod deserialize;
 mod election;
-mod ledgerstate;
 mod rational;
 
 #[derive(Error, Debug)]
@@ -446,8 +444,7 @@ pub(crate) fn calculate_leader_logs(
         Some(value) => value,
     };
 
-    let ledger_info = calculate_ledger_state_sigma_d_and_extra_entropy(pool_stake, active_stake, &d, extra_entropy)?;
-    let extra_entropy_vec = ledger_info.extra_entropy.as_ref().map(hex::decode).transpose()?;
+    let extra_entropy_vec = extra_entropy.as_ref().map(hex::decode).transpose()?;
 
     let tip_slot_number = match nonce {
         Some(_) => {
@@ -546,7 +543,7 @@ pub(crate) fn calculate_leader_logs(
             let nh = block_store.get_prev_hash_before_slot(first_slot_of_prev_epoch)?;
             debug!("nh: {}", nh);
 
-            debug!("extra_entropy: {:?}", &ledger_info.extra_entropy);
+            debug!("extra_entropy: {:?}", extra_entropy);
             generate_epoch_nonce(nc, nh, extra_entropy_vec.as_deref())
         }
     };
@@ -570,11 +567,10 @@ pub(crate) fn calculate_leader_logs(
         ));
     }
 
-    let sigma = FixedDecimal::from(ledger_info.sigma.0) / FixedDecimal::from(ledger_info.sigma.1);
+    let sigma = FixedDecimal::from(*pool_stake) / FixedDecimal::from(*active_stake);
     debug!("sigma: {}", &sigma);
-    debug!("decentralization_param: {:?}", &ledger_info.decentralization);
+    debug!("decentralization_param: {:?}", &d);
 
-    let d = ledger_info.decentralization;
     let active_slots_coeff = shelley.active_slots_coeff.to_fixed();
     let d_multiplier = if consensus == "tpraos" {
         ExactRatio {
@@ -600,16 +596,16 @@ pub(crate) fn calculate_leader_logs(
         max_performance: 0.0,
         pool_id: pool_id.to_string(),
         sigma: f64::from_str(&sigma.to_string())?,
-        active_stake: ledger_info.sigma.0,
-        total_active_stake: ledger_info.sigma.1,
+        active_stake: *pool_stake,
+        total_active_stake: *active_stake,
         d: f64::from_str(&d.to_fixed().to_string())?,
         f: f64::from_str(&shelley.active_slots_coeff.to_fixed().to_string())?,
         assigned_slots: vec![],
     };
 
     let threshold = election::LeaderThreshold::new(
-        ledger_info.sigma.0,
-        ledger_info.sigma.1,
+        *pool_stake,
+        *active_stake,
         &shelley.active_slots_coeff,
         if consensus == "tpraos" { 64 } else { 32 },
     )?;
