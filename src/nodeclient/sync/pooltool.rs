@@ -44,55 +44,33 @@ pub(crate) struct Pool {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct PooltoolStats0 {
-    api_key: String,
-    pool_id: String,
-    data: PooltoolData0,
+struct PooltoolStats<'a> {
+    api_key: &'a str,
+    pool_id: &'a str,
+    data: PooltoolData<'a>,
 }
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct PooltoolData0 {
-    node_id: String,
-    version: String,
+struct PooltoolData<'a> {
+    node_id: &'a str,
+    version: &'a str,
     at: String,
     block_no: u64,
     slot_no: u64,
     block_hash: String,
     parent_hash: String,
     leader_vrf: String,
-    leader_vrf_proof: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    leader_vrf_proof: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    block_vrf: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    block_vrf_proof: Option<String>,
     node_v_key: String,
     protocol_major_version: u64,
     protocol_minor_version: u64,
-    platform: String,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct PooltoolStats1 {
-    api_key: String,
-    pool_id: String,
-    data: PooltoolData1,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct PooltoolData1 {
-    node_id: String,
-    version: String,
-    at: String,
-    block_no: u64,
-    slot_no: u64,
-    block_hash: String,
-    parent_hash: String,
-    leader_vrf: String,
-    block_vrf: String,
-    block_vrf_proof: String,
-    node_v_key: String,
-    protocol_major_version: u64,
-    protocol_minor_version: u64,
-    platform: String,
+    platform: &'a str,
 }
 
 async fn read_node_version(cardano_node_path: &Path) -> Result<String, super::Error> {
@@ -206,56 +184,39 @@ impl PoolToolNotifier {
     }
 
     fn request_for(&self, header: &BlockHeader) -> Result<reqwest::RequestBuilder, super::Error> {
-        let node_version = self.node_version.borrow().clone();
-        let (endpoint, body) = if header.block_vrf_0.is_empty() {
-            (
-                "/v0/sendstats",
-                serde_json::to_string(&PooltoolStats0 {
-                    api_key: self.api_key.clone(),
-                    pool_id: self.pool_id.clone(),
-                    data: PooltoolData0 {
-                        node_id: String::new(),
-                        version: node_version,
-                        at: Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
-                        block_no: header.block_number,
-                        slot_no: header.slot_number,
-                        block_hash: hex::encode(&header.hash),
-                        parent_hash: hex::encode(&header.prev_hash),
-                        leader_vrf: hex::encode(&header.leader_vrf_0),
-                        leader_vrf_proof: hex::encode(&header.leader_vrf_1),
-                        node_v_key: hex::encode(&header.node_vkey),
-                        protocol_major_version: header.protocol_major_version,
-                        protocol_minor_version: header.protocol_minor_version,
-                        platform: "cncli".into(),
-                    },
-                }),
-            )
+        let node_version = self.node_version.borrow();
+        let (endpoint, leader_vrf_proof, block_vrf, block_vrf_proof) = if header.block_vrf_0.is_empty() {
+            ("/v0/sendstats", Some(hex::encode(&header.leader_vrf_1)), None, None)
         } else {
             (
                 "/v1/sendstats",
-                serde_json::to_string(&PooltoolStats1 {
-                    api_key: self.api_key.clone(),
-                    pool_id: self.pool_id.clone(),
-                    data: PooltoolData1 {
-                        node_id: String::new(),
-                        version: node_version,
-                        at: Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
-                        block_no: header.block_number,
-                        slot_no: header.slot_number,
-                        block_hash: hex::encode(&header.hash),
-                        parent_hash: hex::encode(&header.prev_hash),
-                        leader_vrf: hex::encode(&header.leader_vrf_0),
-                        block_vrf: hex::encode(&header.block_vrf_0),
-                        block_vrf_proof: hex::encode(&header.block_vrf_1),
-                        node_v_key: hex::encode(&header.node_vkey),
-                        protocol_major_version: header.protocol_major_version,
-                        protocol_minor_version: header.protocol_minor_version,
-                        platform: "cncli".into(),
-                    },
-                }),
+                None,
+                Some(hex::encode(&header.block_vrf_0)),
+                Some(hex::encode(&header.block_vrf_1)),
             )
         };
-        let body = body.map_err(|_| super::Error::Reporter("Cannot serialize PoolTool request".into()))?;
+        let body = serde_json::to_string(&PooltoolStats {
+            api_key: &self.api_key,
+            pool_id: &self.pool_id,
+            data: PooltoolData {
+                node_id: "",
+                version: &node_version,
+                at: Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
+                block_no: header.block_number,
+                slot_no: header.slot_number,
+                block_hash: hex::encode(&header.hash),
+                parent_hash: hex::encode(&header.prev_hash),
+                leader_vrf: hex::encode(&header.leader_vrf_0),
+                leader_vrf_proof,
+                block_vrf,
+                block_vrf_proof,
+                node_v_key: hex::encode(&header.node_vkey),
+                protocol_major_version: header.protocol_major_version,
+                protocol_minor_version: header.protocol_minor_version,
+                platform: "cncli",
+            },
+        })
+        .map_err(|_| super::Error::Reporter("Cannot serialize PoolTool request".into()))?;
         Ok(self.client.post(format!("{}{endpoint}", self.base_url)).body(body))
     }
 
@@ -592,6 +553,7 @@ mod tests {
                 } else {
                     assert_eq!(data["leaderVrfProof"], hex::encode([7; 32]));
                     assert!(data.get("blockVrf").is_none());
+                    assert!(data.get("blockVrfProof").is_none());
                 }
             }
             drop(tx);
