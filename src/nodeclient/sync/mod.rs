@@ -110,6 +110,7 @@ impl From<blockstore::Error> for Error {
 }
 
 #[derive(Debug, Clone)]
+#[cfg_attr(test, derive(PartialEq, Eq))]
 pub(crate) struct BlockHeader {
     pub block_number: u64,
     pub slot_number: u64,
@@ -208,98 +209,110 @@ impl ChainObserver {
     }
 }
 
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 enum Continuation {
     Proceed,
     DropOut,
 }
 
+struct EraHeaderFields {
+    block_vrf_0: Vec<u8>,
+    block_vrf_1: Vec<u8>,
+    eta_vrf_1: Vec<u8>,
+    leader_vrf_1: Vec<u8>,
+    block_size: u64,
+    block_body_hash: Vec<u8>,
+    pool_opcert: Vec<u8>,
+    unknown_0: u64,
+    unknown_1: u64,
+    unknown_2: Vec<u8>,
+    protocol_major_version: u64,
+    protocol_minor_version: u64,
+}
+
 impl ChainObserver {
     fn on_roll_forward(&mut self, content: &HeaderContent, tip: &Tip) -> Result<Continuation, Error> {
-        let mut result: Result<Continuation, Error> = Ok(Continuation::Proceed);
-        match content.byron_prefix {
-            None => {
-                let multi_era_header = MultiEraHeader::decode(content.variant, None, &content.cbor)?;
-                let hash = multi_era_header.hash();
-                let slot = multi_era_header.slot();
-                let nonce_vrf_output = multi_era_header.nonce_vrf_output()?;
-                let leader_vrf_output = multi_era_header.leader_vrf_output()?;
-                match &multi_era_header {
-                    MultiEraHeader::EpochBoundary(_epoch_boundary_header) => {
-                        warn!("skipping epoch boundary header!")
-                    }
-                    MultiEraHeader::Byron(_byron_header) => {
-                        warn!("skipping byron block header!");
-                    }
-                    MultiEraHeader::ShelleyCompatible(header) => {
-                        //sqlite only handles signed values so some casting is done here
-                        result = self.on_header(
-                            BlockHeader {
-                                block_number: header.header_body.block_number,
-                                slot_number: slot,
-                                hash: hash.to_vec(),
-                                prev_hash: match header.header_body.prev_hash {
-                                    None => vec![],
-                                    Some(prev_hash) => prev_hash.to_vec(),
-                                },
-                                node_vkey: header.header_body.issuer_vkey.to_vec(),
-                                node_vrf_vkey: header.header_body.vrf_vkey.to_vec(),
-                                block_vrf_0: vec![],
-                                block_vrf_1: vec![],
-                                eta_vrf_0: nonce_vrf_output,
-                                eta_vrf_1: header.header_body.nonce_vrf.1.to_vec(),
-                                leader_vrf_0: leader_vrf_output,
-                                leader_vrf_1: header.header_body.leader_vrf.1.to_vec(),
-                                block_size: header.header_body.block_body_size,
-                                block_body_hash: header.header_body.block_body_hash.to_vec(),
-                                pool_opcert: header.header_body.operational_cert_hot_vkey.to_vec(),
-                                unknown_0: header.header_body.operational_cert_sequence_number,
-                                unknown_1: header.header_body.operational_cert_kes_period,
-                                unknown_2: header.header_body.operational_cert_sigma.to_vec(),
-                                protocol_major_version: header.header_body.protocol_major,
-                                protocol_minor_version: header.header_body.protocol_minor,
-                            },
-                            tip,
-                        );
-                    }
-                    MultiEraHeader::BabbageCompatible(header) => {
-                        //sqlite only handles signed values so some casting is done here
-                        result = self.on_header(
-                            BlockHeader {
-                                block_number: header.header_body.block_number,
-                                slot_number: slot,
-                                hash: hash.to_vec(),
-                                prev_hash: match header.header_body.prev_hash {
-                                    None => vec![],
-                                    Some(prev_hash) => prev_hash.to_vec(),
-                                },
-                                node_vkey: header.header_body.issuer_vkey.to_vec(),
-                                node_vrf_vkey: header.header_body.vrf_vkey.to_vec(),
-                                block_vrf_0: header.header_body.vrf_result.0.to_vec(),
-                                block_vrf_1: header.header_body.vrf_result.1.to_vec(),
-                                eta_vrf_0: nonce_vrf_output,
-                                eta_vrf_1: vec![],
-                                leader_vrf_0: leader_vrf_output,
-                                leader_vrf_1: vec![],
-                                block_size: header.header_body.block_body_size,
-                                block_body_hash: header.header_body.block_body_hash.to_vec(),
-                                pool_opcert: header.header_body.operational_cert.operational_cert_hot_vkey.to_vec(),
-                                unknown_0: header.header_body.operational_cert.operational_cert_sequence_number,
-                                unknown_1: header.header_body.operational_cert.operational_cert_kes_period,
-                                unknown_2: header.header_body.operational_cert.operational_cert_sigma.to_vec(),
-                                protocol_major_version: header.header_body.protocol_version.0,
-                                protocol_minor_version: header.header_body.protocol_version.1,
-                            },
-                            tip,
-                        );
-                    }
-                }
-            }
-            Some(_) => {
-                warn!("skipping byron block!");
-            }
+        if content.byron_prefix.is_some() {
+            warn!("skipping byron block!");
+            return Ok(Continuation::Proceed);
         }
 
-        result
+        let multi_era_header = MultiEraHeader::decode(content.variant, None, &content.cbor)?;
+        let nonce_vrf_output = multi_era_header.nonce_vrf_output()?;
+        let leader_vrf_output = multi_era_header.leader_vrf_output()?;
+        let era_fields = match &multi_era_header {
+            MultiEraHeader::EpochBoundary(_epoch_boundary_header) => {
+                warn!("skipping epoch boundary header!");
+                return Ok(Continuation::Proceed);
+            }
+            MultiEraHeader::Byron(_byron_header) => {
+                warn!("skipping byron block header!");
+                return Ok(Continuation::Proceed);
+            }
+            MultiEraHeader::ShelleyCompatible(header) => {
+                let body = &header.header_body;
+                EraHeaderFields {
+                    block_vrf_0: vec![],
+                    block_vrf_1: vec![],
+                    eta_vrf_1: body.nonce_vrf.1.to_vec(),
+                    leader_vrf_1: body.leader_vrf.1.to_vec(),
+                    block_size: body.block_body_size,
+                    block_body_hash: body.block_body_hash.to_vec(),
+                    pool_opcert: body.operational_cert_hot_vkey.to_vec(),
+                    unknown_0: body.operational_cert_sequence_number,
+                    unknown_1: body.operational_cert_kes_period,
+                    unknown_2: body.operational_cert_sigma.to_vec(),
+                    protocol_major_version: body.protocol_major,
+                    protocol_minor_version: body.protocol_minor,
+                }
+            }
+            MultiEraHeader::BabbageCompatible(header) => {
+                let body = &header.header_body;
+                let opcert = &body.operational_cert;
+                EraHeaderFields {
+                    block_vrf_0: body.vrf_result.0.to_vec(),
+                    block_vrf_1: body.vrf_result.1.to_vec(),
+                    eta_vrf_1: vec![],
+                    leader_vrf_1: vec![],
+                    block_size: body.block_body_size,
+                    block_body_hash: body.block_body_hash.to_vec(),
+                    pool_opcert: opcert.operational_cert_hot_vkey.to_vec(),
+                    unknown_0: opcert.operational_cert_sequence_number,
+                    unknown_1: opcert.operational_cert_kes_period,
+                    unknown_2: opcert.operational_cert_sigma.to_vec(),
+                    protocol_major_version: body.protocol_version.0,
+                    protocol_minor_version: body.protocol_version.1,
+                }
+            }
+        };
+
+        self.on_header(
+            BlockHeader {
+                block_number: multi_era_header.number(),
+                slot_number: multi_era_header.slot(),
+                hash: multi_era_header.hash().to_vec(),
+                prev_hash: multi_era_header
+                    .previous_hash()
+                    .map_or_else(Vec::new, |prev_hash| prev_hash.to_vec()),
+                node_vkey: multi_era_header.issuer_vkey().unwrap_or_default().to_vec(),
+                node_vrf_vkey: multi_era_header.vrf_vkey().unwrap_or_default().to_vec(),
+                block_vrf_0: era_fields.block_vrf_0,
+                block_vrf_1: era_fields.block_vrf_1,
+                eta_vrf_0: nonce_vrf_output,
+                eta_vrf_1: era_fields.eta_vrf_1,
+                leader_vrf_0: leader_vrf_output,
+                leader_vrf_1: era_fields.leader_vrf_1,
+                block_size: era_fields.block_size,
+                block_body_hash: era_fields.block_body_hash,
+                pool_opcert: era_fields.pool_opcert,
+                unknown_0: era_fields.unknown_0,
+                unknown_1: era_fields.unknown_1,
+                unknown_2: era_fields.unknown_2,
+                protocol_major_version: era_fields.protocol_major_version,
+                protocol_minor_version: era_fields.protocol_minor_version,
+            },
+            tip,
+        )
     }
 
     fn on_rollback(&mut self, point: &Point) -> Result<Continuation, Error> {
@@ -1153,5 +1166,288 @@ mod tests {
             assert_eq!(&points[20..24], bootstrap_points().as_slice());
             assert_eq!(points[24], Point::Origin);
         }
+    }
+
+    #[derive(Clone)]
+    struct TestLogWriter(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for TestLogWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .map_err(|_| std::io::Error::other("log lock poisoned"))?
+                .extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn with_captured_logs<T>(f: impl FnOnce() -> T) -> (T, String) {
+        let logs = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let writer = TestLogWriter(logs.clone());
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .without_time()
+            .with_writer(move || writer.clone())
+            .finish();
+        let output = tracing::subscriber::with_default(subscriber, f);
+        let captured = String::from_utf8(
+            logs.lock()
+                .map_or_else(|poison| poison.into_inner().clone(), |buf| buf.clone()),
+        )
+        .unwrap();
+        (output, captured)
+    }
+
+    fn encode_shelley_header(prev_hash: Option<[u8; 32]>) -> Vec<u8> {
+        let mut cbor = Vec::new();
+        let mut encoder = minicbor::Encoder::new(&mut cbor);
+        encoder.array(2).unwrap();
+        encoder.array(15).unwrap();
+        encoder.u64(42).unwrap();
+        encoder.u64(4200).unwrap();
+        match prev_hash {
+            Some(prev) => {
+                encoder.bytes(&prev).unwrap();
+            }
+            None => {
+                encoder.null().unwrap();
+            }
+        }
+        encoder.bytes(&[0x11; 32]).unwrap();
+        encoder.bytes(&[0x22; 32]).unwrap();
+        encoder.array(2).unwrap();
+        encoder.bytes(&[0x33; 64]).unwrap();
+        encoder.bytes(&[0x44; 80]).unwrap();
+        encoder.array(2).unwrap();
+        encoder.bytes(&[0x55; 64]).unwrap();
+        encoder.bytes(&[0x66; 80]).unwrap();
+        encoder.u64(1024).unwrap();
+        encoder.bytes(&[0x77; 32]).unwrap();
+        encoder.bytes(&[0x88; 32]).unwrap();
+        encoder.u64(7).unwrap();
+        encoder.u64(99).unwrap();
+        encoder.bytes(&[0x99; 64]).unwrap();
+        encoder.u64(6).unwrap();
+        encoder.u64(2).unwrap();
+        encoder.bytes(&[0xaa; 448]).unwrap();
+        cbor
+    }
+
+    fn encode_babbage_header(prev_hash: Option<[u8; 32]>) -> Vec<u8> {
+        let mut cbor = Vec::new();
+        let mut encoder = minicbor::Encoder::new(&mut cbor);
+        encoder.array(2).unwrap();
+        encoder.array(10).unwrap();
+        encoder.u64(84).unwrap();
+        encoder.u64(8400).unwrap();
+        match prev_hash {
+            Some(prev) => {
+                encoder.bytes(&prev).unwrap();
+            }
+            None => {
+                encoder.null().unwrap();
+            }
+        }
+        encoder.bytes(&[0x21; 32]).unwrap();
+        encoder.bytes(&[0x23; 32]).unwrap();
+        encoder.array(2).unwrap();
+        encoder.bytes(&[0x34; 64]).unwrap();
+        encoder.bytes(&[0x45; 80]).unwrap();
+        encoder.u64(2048).unwrap();
+        encoder.bytes(&[0x56; 32]).unwrap();
+        encoder.array(4).unwrap();
+        encoder.bytes(&[0x67; 32]).unwrap();
+        encoder.u64(12).unwrap();
+        encoder.u64(140).unwrap();
+        encoder.bytes(&[0x78; 64]).unwrap();
+        encoder.array(2).unwrap();
+        encoder.u64(9).unwrap();
+        encoder.u64(1).unwrap();
+        encoder.bytes(&[0xbb; 448]).unwrap();
+        cbor
+    }
+
+    fn encode_byron_header() -> Vec<u8> {
+        let mut cbor = Vec::new();
+        let mut encoder = minicbor::Encoder::new(&mut cbor);
+        encoder.array(5).unwrap();
+        encoder.u32(764_824_073).unwrap();
+        encoder.bytes(&[0x01; 32]).unwrap();
+        encoder.array(4).unwrap();
+        encoder.array(3).unwrap();
+        encoder.u32(0).unwrap();
+        encoder.bytes(&[0x02; 32]).unwrap();
+        encoder.bytes(&[0x03; 32]).unwrap();
+        encoder.array(2).unwrap();
+        encoder.u8(3).unwrap();
+        encoder.bytes(&[0x04; 32]).unwrap();
+        encoder.bytes(&[0x05; 32]).unwrap();
+        encoder.bytes(&[0x06; 32]).unwrap();
+        encoder.array(4).unwrap();
+        encoder.array(2).unwrap();
+        encoder.u64(1).unwrap();
+        encoder.u64(2).unwrap();
+        encoder.bytes(&[0x07; 64]).unwrap();
+        encoder.array(1).unwrap();
+        encoder.u64(10).unwrap();
+        encoder.array(2).unwrap();
+        encoder.u8(0).unwrap();
+        encoder.bytes(&[0x08; 64]).unwrap();
+        encoder.array(4).unwrap();
+        encoder.array(3).unwrap();
+        encoder.u16(1).unwrap();
+        encoder.u16(0).unwrap();
+        encoder.u8(0).unwrap();
+        encoder.array(2).unwrap();
+        encoder.str("cardano-sl").unwrap();
+        encoder.u32(1).unwrap();
+        encoder.map(0).unwrap();
+        encoder.bytes(&[0x09; 32]).unwrap();
+        cbor
+    }
+
+    #[test]
+    fn on_roll_forward_populates_all_shelley_compatible_fields_and_prev_hash_variants() {
+        with_captured_logs(|| {
+            for variant in 1..=4 {
+                for prev_hash in [Some([0x10; 32]), None] {
+                    let cbor = encode_shelley_header(prev_hash);
+                    let content = HeaderContent {
+                        variant,
+                        byron_prefix: None,
+                        cbor: cbor.clone(),
+                    };
+                    let (sender, receiver) = tokio::sync::watch::channel(None);
+                    let mut observer = ChainObserver::new(ChainSink::Tip(sender), true);
+
+                    let continuation = observer.on_roll_forward(&content, &Tip(Point::Origin, 100)).unwrap();
+                    assert_eq!(continuation, Continuation::Proceed);
+
+                    let actual = receiver.borrow().clone().expect("expected Shelley BlockHeader");
+                    let expected = BlockHeader {
+                        block_number: 42,
+                        slot_number: 4200,
+                        hash: pallas_crypto::hash::Hasher::<256>::hash(&cbor).to_vec(),
+                        prev_hash: prev_hash.map_or_else(Vec::new, |prev| prev.to_vec()),
+                        node_vkey: vec![0x11; 32],
+                        node_vrf_vkey: vec![0x22; 32],
+                        block_vrf_0: vec![],
+                        block_vrf_1: vec![],
+                        eta_vrf_0: vec![0x33; 64],
+                        eta_vrf_1: vec![0x44; 80],
+                        leader_vrf_0: vec![0x55; 64],
+                        leader_vrf_1: vec![0x66; 80],
+                        block_size: 1024,
+                        block_body_hash: vec![0x77; 32],
+                        pool_opcert: vec![0x88; 32],
+                        unknown_0: 7,
+                        unknown_1: 99,
+                        unknown_2: vec![0x99; 64],
+                        protocol_major_version: 6,
+                        protocol_minor_version: 2,
+                    };
+                    assert_eq!(actual, expected);
+
+                    let at_tip = observer.on_roll_forward(&content, &Tip(Point::Origin, 42)).unwrap();
+                    assert_eq!(at_tip, Continuation::DropOut);
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn on_roll_forward_populates_all_babbage_compatible_fields_and_prev_hash_variants() {
+        with_captured_logs(|| {
+            let vrf_0 = [0x34; 64];
+            let expected_eta_vrf_0 =
+                pallas_crypto::hash::Hasher::<256>::hash(&[b"N".as_slice(), &vrf_0].concat()).to_vec();
+            let expected_leader_vrf_0 =
+                pallas_crypto::hash::Hasher::<256>::hash(&[b"L".as_slice(), &vrf_0].concat()).to_vec();
+
+            for variant in [5, 6] {
+                for prev_hash in [Some([0x20; 32]), None] {
+                    let cbor = encode_babbage_header(prev_hash);
+                    let content = HeaderContent {
+                        variant,
+                        byron_prefix: None,
+                        cbor: cbor.clone(),
+                    };
+                    let (sender, receiver) = tokio::sync::watch::channel(None);
+                    let mut observer = ChainObserver::new(ChainSink::Tip(sender), false);
+
+                    let continuation = observer.on_roll_forward(&content, &Tip(Point::Origin, 100)).unwrap();
+                    assert_eq!(continuation, Continuation::Proceed);
+
+                    let actual = receiver.borrow().clone().expect("expected Babbage BlockHeader");
+                    let expected = BlockHeader {
+                        block_number: 84,
+                        slot_number: 8400,
+                        hash: pallas_crypto::hash::Hasher::<256>::hash(&cbor).to_vec(),
+                        prev_hash: prev_hash.map_or_else(Vec::new, |prev| prev.to_vec()),
+                        node_vkey: vec![0x21; 32],
+                        node_vrf_vkey: vec![0x23; 32],
+                        block_vrf_0: vrf_0.to_vec(),
+                        block_vrf_1: vec![0x45; 80],
+                        eta_vrf_0: expected_eta_vrf_0.clone(),
+                        eta_vrf_1: vec![],
+                        leader_vrf_0: expected_leader_vrf_0.clone(),
+                        leader_vrf_1: vec![],
+                        block_size: 2048,
+                        block_body_hash: vec![0x56; 32],
+                        pool_opcert: vec![0x67; 32],
+                        unknown_0: 12,
+                        unknown_1: 140,
+                        unknown_2: vec![0x78; 64],
+                        protocol_major_version: 9,
+                        protocol_minor_version: 1,
+                    };
+                    assert_eq!(actual, expected);
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn on_roll_forward_skips_byron_prefix_and_rejects_decoded_byron_variant_zero() {
+        let ((), logs) = with_captured_logs(|| {
+            let (sender, receiver) = tokio::sync::watch::channel(None);
+            let mut observer = ChainObserver::new(ChainSink::Tip(sender), false);
+
+            let prefixed_byron = HeaderContent {
+                variant: 0,
+                byron_prefix: Some((1, 42)),
+                cbor: vec![0xff],
+            };
+            let continuation = observer
+                .on_roll_forward(&prefixed_byron, &Tip(Point::Origin, 100))
+                .unwrap();
+            assert_eq!(continuation, Continuation::Proceed);
+            assert!(receiver.borrow().is_none());
+
+            let byron_cbor = encode_byron_header();
+            assert!(matches!(
+                MultiEraHeader::decode(0, None, &byron_cbor).unwrap(),
+                MultiEraHeader::Byron(_)
+            ));
+            let decoded_byron = HeaderContent {
+                variant: 0,
+                byron_prefix: None,
+                cbor: byron_cbor,
+            };
+            let err = observer
+                .on_roll_forward(&decoded_byron, &Tip(Point::Origin, 100))
+                .unwrap_err();
+            assert!(matches!(
+                err,
+                Error::PallasTraverse(pallas_traverse::Error::InvalidEra(pallas_traverse::Era::Byron))
+            ));
+            assert!(receiver.borrow().is_none());
+        });
+        assert!(logs.contains("skipping byron block!"), "unexpected logs: {logs}");
     }
 }
