@@ -48,10 +48,9 @@ export PGPASSFILE="${PGPASSFILE:-}"
 # ------------------------------------------------------------------------------
 # Binaries (override via environment if needed; default to PATH)
 # ------------------------------------------------------------------------------
-binCardanoCli="${binCardanoCli:-cardano-cli}"
-binCnCli="${binCnCli:-cncli}"
 binJq="${binJq:-jq}"
 binMail="${binMail:-mail}"
+binPsql="${binPsql:-psql}"
 binTimeout="${binTimeout:-timeout}"
 
 # ------------------------------------------------------------------------------
@@ -67,9 +66,9 @@ DEBUG="${DEBUG:-0}"                            # set DEBUG=1 to enable bash -x
 TEST="${TEST:-0}"
 FORCE_EMAIL="${FORCE_EMAIL:-0}"
 CSV_OVERRIDE="${CSV_OVERRIDE:-}"
-POSTGRES=${POSTGRES:-0}
-CURRENT=${CURRENT:-0}
-NEXT=${NEXT:-0}
+POSTGRES="${POSTGRES:-0}"
+CURRENT="${CURRENT:-0}"
+NEXT="${NEXT:-0}"
 
 usage() {
   cat <<EOF
@@ -105,7 +104,7 @@ done
 # Strict mode + logging + error trap
 # ------------------------------------------------------------------------------
 if [[ "${DEBUG}" == "1" ]]; then set -x; fi
-if [[ "$useScriptLogging" == "1" || "${useScriptLogging,,}" == "true" ]]; then mkdir -p "${LOG_DIR}"; fi
+mkdir -p "${LOG_DIR}"
 
 log() {
   # usage: log "message"
@@ -126,17 +125,16 @@ on_err() {
   local exit_code=$?
   local line_no=${BASH_LINENO[0]}
   log "ERROR: Script failed at line ${line_no} (exit ${exit_code}). Last command: '${BASH_COMMAND}'"
-  log "Hint: check ${LOG_FILE} for full history."
+  if [[ "$useScriptLogging" == "1" || "${useScriptLogging,,}" == "true" ]]; then
+    log "Hint: check ${LOG_FILE} for full history."
+  fi
   exit "${exit_code}"
 }
 trap on_err ERR
 
 # Concurrency lock
-if [[ "$useScriptLogging" == "1" || "${useScriptLogging,,}" == "true" ]];
-then
-  exec {lock_fd}>"${LOCK_FILE}" || die "Cannot open lock ${LOCK_FILE}"
-  flock -n "${lock_fd}" || die "Another instance is running (lock: ${LOCK_FILE})"
-fi
+exec {lock_fd}>"${LOCK_FILE}" || die "Cannot open lock ${LOCK_FILE}"
+flock -n "${lock_fd}" || die "Another instance is running (lock: ${LOCK_FILE})"
 
 # ------------------------------------------------------------------------------
 # Validate environment / inputs
@@ -147,6 +145,9 @@ fi
 for x in "${binCardanoCli}" "${binCnCli}" "${binJq}" "${binTimeout}"; do
   command -v "${x}" >/dev/null 2>&1 || die "Missing or not executable (not in PATH?): ${x}"
 done
+if [[ "${saveToPostgres}" != "none" || "${POSTGRES}" == "1" ]]; then
+  command -v "${binPsql}" >/dev/null 2>&1 || die "Missing or not executable (not in PATH?): ${binPsql}"
+fi
 
 # Warn early if mail is configured but binary missing (email is optional)
 if [[ -n "${mailLeaderLogTo}" && ! $(command -v "${binMail}" 2>/dev/null) ]]; then
@@ -261,7 +262,11 @@ calculateLeaderLog () {
   status="$("${binJq}" -er '.status' < "${leaderlogJsonFile}")" || die "Invalid leaderlog JSON"
   if [[ "${status}" != "ok" ]]; then
     log "Leaderlog status not ok. Full JSON follows:"
-    cat "${leaderlogJsonFile}" | tee -a "${LOG_FILE}"
+    if [[ "$useScriptLogging" == "1" || "${useScriptLogging,,}" == "true" ]]; then
+      tee -a "${LOG_FILE}" < "${leaderlogJsonFile}"
+    else
+      cat "${leaderlogJsonFile}"
+    fi
     die "Leaderlog status='${status}'"
   fi
   log "Leaderlog calculation done (status=ok)"
@@ -303,10 +308,9 @@ sendPoolToolSlots () {
     log "CNCLI status ok"
 
     log "Sending slots to PoolTool…"
-    local result
-    if ! result="$(run_timeout nice -n19 "${binCnCli}" sendslots \
+    if ! run_timeout nice -n19 "${binCnCli}" sendslots \
         --db "${dbCnCli}" --byron-genesis "${byronGenesisFile}" \
-        --shelley-genesis "${shelleyGenesisFile}" --config "${jsonPoolTool}")"; then
+        --shelley-genesis "${shelleyGenesisFile}" --config "${jsonPoolTool}"; then
       die "cncli sendslots failed"
     fi
     # Successful sendslots has no JSON envelope; exit status is authoritative.
@@ -356,7 +360,7 @@ writeLeaderProm ()
   fi
 }
 
-saveToPostgres()
+writeLeaderPostgres ()
 {
   if [[ "${saveToPostgres}" != 'none' ]];
   then
@@ -469,7 +473,7 @@ saveToPostgres()
     fi
 
     log "Saving '${saveToPostgres}' slots to PostgreSQL... "
-    printf '%s\n' "${sqlStatements[@]}" | psql --single-transaction -v ON_ERROR_STOP=1 -q
+    printf '%s\n' "${sqlStatements[@]}" | "${binPsql}" --single-transaction -v ON_ERROR_STOP=1 -q
     log "Saved ${slotCount} of ${totalSlots} slots to PostgreSQL."
   else
     log "Not saving any slots to PostgreSQL."
@@ -482,7 +486,7 @@ saveToPostgres()
 if [[ "${TEST}" == "1" ]]; then
   if [[ "${POSTGRES}" == "1" ]]; then
   log "TEST mode: checking connection to PostgeSQL only..."
-    psql -c '\conninfo'
+    "${binPsql}" -c '\conninfo'
     exit 0
   fi
 
@@ -490,7 +494,7 @@ if [[ "${TEST}" == "1" ]]; then
   calculateLeaderLog current "${currentEpoch}" stakeSet
   writeLeaderSlots
   writeLeaderProm
-  saveToPostgres
+  writeLeaderPostgres
 
   if [[ "${FORCE_EMAIL}" == "1" ]]; then
     log "TEST mode: force emailing leaderlog"
@@ -509,11 +513,11 @@ fi
 # Run within 10 minutes of epoch start
 if [[ ( $dayOfEpoch -eq 0 && $secondsLeftInEpoch -lt 432000 && $secondsLeftInEpoch -gt 431400 ) || $CURRENT -eq 1 ]]; then
   calculateLeaderLog prev $((currentEpoch-1)) stakeGo
-  saveToPostgres
+  writeLeaderPostgres
   calculateLeaderLog current "${currentEpoch}" stakeSet
   sendPoolToolSlots
   writeLeaderProm
-  saveToPostgres
+  writeLeaderPostgres
 fi
 
 # Run as soon as the leaderlog is available (day 4, ~1.5 days left)
@@ -521,7 +525,7 @@ if [[ ( $dayOfEpoch -eq 4 && $secondsLeftInEpoch -le 129600 && $secondsLeftInEpo
   calculateLeaderLog next $((currentEpoch+1)) stakeMark
   mailLeaderLog next $((currentEpoch+1))
   writeLeaderSlots
-  saveToPostgres
+  writeLeaderPostgres
 fi
 
 log "Completed cncli-leaderlog run"

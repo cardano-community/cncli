@@ -18,7 +18,7 @@ SNAPSHOT=$("$CARDANO_CLI_BIN" query stake-snapshot --stake-pool-id "$CNCLI_POOL_
 "$CNCLI_BIN" sync --db "$CNCLI_DB" --host "$CNCLI_NODE_HOST" --port "$CNCLI_NODE_PORT" --no-service
 if grep -q '"pools"' <<<"$SNAPSHOT"; then
     STAKES=$(grep -oP '(?<=    "stakeGo": )\d+(?=,?)' <<<"$SNAPSHOT" | tr '\n' ' ')
-    read -r POOL_STAKE ACTIVE_STAKE REST <<<"$STAKES"
+    read -r POOL_STAKE ACTIVE_STAKE _ <<<"$STAKES"
 else
     POOL_STAKE=$(grep -oP '(?<=    "poolStakeGo": )\d+(?=,?)' <<<"$SNAPSHOT")
     ACTIVE_STAKE=$(grep -oP '(?<=    "activeStakeGo": )\d+(?=,?)' <<<"$SNAPSHOT")
