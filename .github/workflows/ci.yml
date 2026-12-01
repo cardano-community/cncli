@@ -392,12 +392,228 @@ jobs:
             printf 'Release tag %s does not match Cargo.toml version v%s\n' "$GITHUB_REF_NAME" "$PROJECT_VERSION" >&2
             exit 1
           fi
-          if [[ "$TARGET" == *-pc-windows-* ]]; then PKG_SUFFIX=".zip"; else PKG_SUFFIX=".tar.gz"; fi
-          PKG_NAME="${PROJECT_NAME}-${PROJECT_VERSION}-${LABEL}-${TARGET}${PKG_SUFFIX}"
           if [[ "$TARGET" == *-pc-windows-* ]]; then
-            7z -y a "$PKG_NAME" "./target/$TARGET/release/cncli.exe"
+            BINARY_NAME="cncli.exe"
+            PKG_SUFFIX=".zip"
           else
-            tar -C "target/$TARGET/release" -czf "$PKG_NAME" cncli
+            BINARY_NAME="cncli"
+            PKG_SUFFIX=".tar.gz"
+          fi
+          PKG_NAME="${PROJECT_NAME}-${PROJECT_VERSION}-${LABEL}-${TARGET}${PKG_SUFFIX}"
+          STAGE_DIR=".package-stage-${TARGET}"
+          VERIFY_TMP="$(mktemp -d)"
+          trap 'rm -rf -- "$STAGE_DIR" "$VERIFY_TMP"' EXIT
+          rm -rf -- "$STAGE_DIR" "$PKG_NAME" "${PKG_NAME}.sha256"
+          mkdir -p "$STAGE_DIR/scripts"
+          chmod 0755 "$STAGE_DIR" "$STAGE_DIR/scripts"
+
+          BINARY_SRC="target/${TARGET}/release/${BINARY_NAME}"
+          test -f "$BINARY_SRC" || { echo "Missing built binary: $BINARY_SRC" >&2; exit 1; }
+          cat "$BINARY_SRC" > "$STAGE_DIR/$BINARY_NAME"
+          chmod 0755 "$STAGE_DIR/$BINARY_NAME"
+
+          test -f LICENSE || { echo "Missing LICENSE" >&2; exit 1; }
+          tr -d '\r' < LICENSE > "$STAGE_DIR/LICENSE"
+          test -s "$STAGE_DIR/LICENSE" || { echo "Empty LICENSE" >&2; exit 1; }
+          chmod 0644 "$STAGE_DIR/LICENSE"
+
+          TRACKED_SCRIPTS=()
+          while IFS= read -r -d '' rel; do
+            if [[ "$rel" == scripts/cncli-*.sh && "$rel" != scripts/*/* ]]; then
+              TRACKED_SCRIPTS+=("$rel")
+            fi
+          done < <(git ls-files -z -- scripts)
+          (( ${#TRACKED_SCRIPTS[@]} > 0 )) || { echo "No tracked scripts/cncli-*.sh files found" >&2; exit 1; }
+          for rel in "${TRACKED_SCRIPTS[@]}"; do
+            test -f "$rel" || { echo "Missing tracked script: $rel" >&2; exit 1; }
+            base="${rel#scripts/}"
+            tr -d '\r' < "$rel" > "$STAGE_DIR/scripts/$base"
+            test -s "$STAGE_DIR/scripts/$base" || { echo "Empty tracked script: $rel" >&2; exit 1; }
+            chmod 0755 "$STAGE_DIR/scripts/$base"
+          done
+
+          if [[ "$TARGET" == *-pc-windows-* ]]; then
+            (cd "$STAGE_DIR" && 7z -y a "../$PKG_NAME" "$BINARY_NAME" LICENSE scripts)
+          else
+            COPYFILE_DISABLE=1 tar -C "$STAGE_DIR" -czf "$PKG_NAME" "$BINARY_NAME" LICENSE scripts
+          fi
+
+          validate_member_path() {
+            local raw_name="$1"
+            local is_dir="$2"
+            local name part
+            if [[ -z "$raw_name" || "$raw_name" == *\\* || "$raw_name" == *:* ]]; then
+              echo "Unsafe archive path in $PKG_NAME: '$raw_name'" >&2
+              return 1
+            fi
+            if [[ "$raw_name" == /* || "$raw_name" == ./* || "$raw_name" == "." || "$raw_name" == *//* ]]; then
+              echo "Unsafe archive path in $PKG_NAME: '$raw_name'" >&2
+              return 1
+            fi
+            if [[ "$is_dir" == "0" && "$raw_name" == */ ]]; then
+              echo "Regular file ends with '/' in $PKG_NAME: '$raw_name'" >&2
+              return 1
+            fi
+            name="$raw_name"
+            if [[ "$is_dir" == "1" && "$name" == */ ]]; then
+              name="${name%/}"
+            fi
+            IFS='/' read -r -a parts <<< "$name"
+            for part in "${parts[@]}"; do
+              if [[ -z "$part" || "$part" == "." || "$part" == ".." || "$part" == ".DS_Store" || "$part" == ._* ]]; then
+                echo "Unsafe or unwanted archive path in $PKG_NAME: '$raw_name'" >&2
+                return 1
+              fi
+            done
+            if [[ "$is_dir" == "1" && "$name" != "scripts" ]]; then
+              echo "Unexpected directory in $PKG_NAME: '$raw_name'" >&2
+              return 1
+            fi
+            printf '%s\n' "$name"
+          }
+
+          {
+            printf '%s\n' "$BINARY_NAME" "LICENSE"
+            for rel in "${TRACKED_SCRIPTS[@]}"; do
+              printf '%s\n' "$rel"
+            done
+          } | LC_ALL=C sort -u > "$VERIFY_TMP/expected.txt"
+
+          : > "$VERIFY_TMP/seen.txt"
+          : > "$VERIFY_TMP/actual.txt"
+
+          if [[ "$PKG_NAME" == *.tar.gz ]]; then
+            tar -tvzf "$PKG_NAME" > "$VERIFY_TMP/tar_v.txt"
+            tar -tzf "$PKG_NAME" > "$VERIFY_TMP/tar_l.txt"
+            saw_scripts_dir=0
+            exec 3< "$VERIFY_TMP/tar_v.txt"
+            exec 4< "$VERIFY_TMP/tar_l.txt"
+            while IFS= read -r verb_line <&3 && IFS= read -r raw_name <&4; do
+              mode="${verb_line%% *}"
+              kind="${mode:0:1}"
+              if [[ "$kind" == "d" ]]; then
+                norm_name="$(validate_member_path "$raw_name" 1)"
+                saw_scripts_dir=1
+                if [[ "$mode" != "drwxr-xr-x" ]]; then
+                  echo "Expected 0755 directory mode on $norm_name in $PKG_NAME, got $mode" >&2
+                  exit 1
+                fi
+                printf '%s\n' "$norm_name" >> "$VERIFY_TMP/seen.txt"
+              elif [[ "$kind" == "-" ]]; then
+                norm_name="$(validate_member_path "$raw_name" 0)"
+                if [[ "$norm_name" == "LICENSE" ]]; then
+                  expected_mode="-rw-r--r--"
+                else
+                  expected_mode="-rwxr-xr-x"
+                fi
+                if [[ "$mode" != "$expected_mode" ]]; then
+                  echo "Expected mode $expected_mode on $norm_name in $PKG_NAME, got $mode" >&2
+                  exit 1
+                fi
+                printf '%s\n' "$norm_name" >> "$VERIFY_TMP/seen.txt"
+                printf '%s\n' "$norm_name" >> "$VERIFY_TMP/actual.txt"
+              else
+                echo "Unsupported tar entry type ($mode) in $PKG_NAME: '$raw_name'" >&2
+                exit 1
+              fi
+            done
+            if IFS= read -r _ <&3 || IFS= read -r _ <&4; then
+              echo "Mismatched tar listing line counts in $PKG_NAME" >&2
+              exit 1
+            fi
+            exec 3<&-
+            exec 4<&-
+            if (( !saw_scripts_dir )); then
+              echo "Missing scripts/ directory entry in $PKG_NAME" >&2
+              exit 1
+            fi
+            bin_size="$(tar -xOzf "$PKG_NAME" "$BINARY_NAME" | wc -c | tr -d '[:space:]')"
+            (( bin_size > 0 )) || { echo "Empty binary $BINARY_NAME in $PKG_NAME" >&2; exit 1; }
+            for rel in LICENSE "${TRACKED_SCRIPTS[@]}"; do
+              tar -xOzf "$PKG_NAME" "$rel" > "$VERIFY_TMP/extracted"
+              test -s "$VERIFY_TMP/extracted" || { echo "Empty file $rel in $PKG_NAME" >&2; exit 1; }
+              if LC_ALL=C grep -q $'\r' "$VERIFY_TMP/extracted"; then
+                echo "CRLF/CR byte found in $rel in $PKG_NAME" >&2
+                exit 1
+              fi
+              cmp -s "$VERIFY_TMP/extracted" "$STAGE_DIR/$rel" || { echo "Content mismatch for $rel in $PKG_NAME" >&2; exit 1; }
+            done
+          elif [[ "$PKG_NAME" == *.zip ]]; then
+            if command -v unzip >/dev/null 2>&1; then
+              while IFS= read -r zip_raw; do
+                zip_raw="${zip_raw%$'\r'}"
+                if [[ "$zip_raw" == *\\* ]]; then
+                  echo "Backslash path found in zip central directory of $PKG_NAME: '$zip_raw'" >&2
+                  exit 1
+                fi
+              done < <(unzip -Z1 "$PKG_NAME")
+            fi
+            host_is_win=0
+            case "$(uname -s)" in
+              MINGW*|MSYS*|CYGWIN*) host_is_win=1 ;;
+            esac
+            7z l -slt "$PKG_NAME" | awk '
+              BEGIN { in_entries = 0; path = ""; folder = ""; size = ""; attrs = ""; sym = "" }
+              function emit() {
+                if (path != "") {
+                  is_sym = (sym != "" || attrs ~ /(^|[[:space:]])l/) ? "1" : "0"
+                  printf "%s|%s|%s|%s\n", (folder == "+" ? "1" : "0"), (size == "" ? "0" : size), is_sym, path
+                }
+                path = ""; folder = ""; size = ""; attrs = ""; sym = ""
+              }
+              {
+                sub(/\r$/, "")
+                if (!in_entries) {
+                  if ($0 == "----------") { in_entries = 1 }
+                  next
+                }
+                if ($0 == "") { emit(); next }
+                if (index($0, "Path = ") == 1) { path = substr($0, 8) }
+                else if (index($0, "Folder = ") == 1) { folder = substr($0, 10) }
+                else if (index($0, "Size = ") == 1) { size = substr($0, 8) }
+                else if (index($0, "Attributes = ") == 1) { attrs = substr($0, 14) }
+                else if (index($0, "Symbolic Link = ") == 1) { sym = substr($0, 17) }
+              }
+              END { emit() }
+            ' > "$VERIFY_TMP/zip_entries.psv"
+            while IFS='|' read -r is_dir entry_size is_sym raw_name; do
+              if [[ "$is_sym" == "1" ]]; then
+                echo "Unsupported symlink entry in $PKG_NAME: '$raw_name'" >&2
+                exit 1
+              fi
+              if (( host_is_win )); then
+                raw_name="${raw_name//\\//}"
+              fi
+              norm_name="$(validate_member_path "$raw_name" "$is_dir")"
+              printf '%s\n' "$norm_name" >> "$VERIFY_TMP/seen.txt"
+              if [[ "$is_dir" == "0" ]]; then
+                (( entry_size > 0 )) || { echo "Empty file $norm_name in $PKG_NAME" >&2; exit 1; }
+                printf '%s\n' "$norm_name" >> "$VERIFY_TMP/actual.txt"
+              fi
+            done < "$VERIFY_TMP/zip_entries.psv"
+            for rel in LICENSE "${TRACKED_SCRIPTS[@]}"; do
+              7z x -so -bd "$PKG_NAME" "$rel" > "$VERIFY_TMP/extracted"
+              test -s "$VERIFY_TMP/extracted" || { echo "Empty file $rel in $PKG_NAME" >&2; exit 1; }
+              if LC_ALL=C grep -q $'\r' "$VERIFY_TMP/extracted"; then
+                echo "CRLF/CR byte found in $rel in $PKG_NAME" >&2
+                exit 1
+              fi
+              cmp -s "$VERIFY_TMP/extracted" "$STAGE_DIR/$rel" || { echo "Content mismatch for $rel in $PKG_NAME" >&2; exit 1; }
+            done
+          else
+            echo "Unsupported archive suffix: $PKG_NAME" >&2
+            exit 1
+          fi
+
+          if [[ -n "$(LC_ALL=C sort "$VERIFY_TMP/seen.txt" | uniq -d)" ]]; then
+            echo "Duplicate archive entries in $PKG_NAME" >&2
+            exit 1
+          fi
+          LC_ALL=C sort "$VERIFY_TMP/actual.txt" > "$VERIFY_TMP/actual_sorted.txt"
+          if ! cmp -s "$VERIFY_TMP/expected.txt" "$VERIFY_TMP/actual_sorted.txt"; then
+            echo "Unexpected archive contents in $PKG_NAME:" >&2
+            diff -u "$VERIFY_TMP/expected.txt" "$VERIFY_TMP/actual_sorted.txt" >&2 || true
+            exit 1
           fi
           if command -v sha256sum >/dev/null 2>&1; then
             DIGEST="$(sha256sum "$PKG_NAME" | awk '{print tolower($1)}' | tr -d '\r')"
@@ -559,6 +775,193 @@ jobs:
             echo "Unexpected artifact set: missing=(${MISSING[*]}), extra=(${EXTRA[*]}), invalid_type=${INVALID_TYPE}" >&2
             exit 1
           fi
+          VERIFY_TMP="$(mktemp -d)"
+          trap 'rm -rf -- "$VERIFY_TMP"' EXIT
+          mkdir -p "$VERIFY_TMP/ref/scripts"
+          test -f LICENSE || { echo "Missing LICENSE" >&2; exit 1; }
+          tr -d '\r' < LICENSE > "$VERIFY_TMP/ref/LICENSE"
+          test -s "$VERIFY_TMP/ref/LICENSE" || { echo "Empty LICENSE" >&2; exit 1; }
+          TRACKED_SCRIPTS=()
+          while IFS= read -r -d '' rel; do
+            if [[ "$rel" == scripts/cncli-*.sh && "$rel" != scripts/*/* ]]; then
+              TRACKED_SCRIPTS+=("$rel")
+            fi
+          done < <(git ls-files -z -- scripts)
+          (( ${#TRACKED_SCRIPTS[@]} > 0 )) || { echo "No tracked scripts/cncli-*.sh files found" >&2; exit 1; }
+          for rel in "${TRACKED_SCRIPTS[@]}"; do
+            test -f "$rel" || { echo "Missing tracked script: $rel" >&2; exit 1; }
+            base="${rel#scripts/}"
+            tr -d '\r' < "$rel" > "$VERIFY_TMP/ref/scripts/$base"
+            test -s "$VERIFY_TMP/ref/scripts/$base" || { echo "Empty tracked script: $rel" >&2; exit 1; }
+          done
+
+          validate_member_path() {
+            local archive="$1"
+            local raw_name="$2"
+            local is_dir="$3"
+            local name part
+            if [[ -z "$raw_name" || "$raw_name" == *\\* || "$raw_name" == *:* ]]; then
+              echo "Unsafe archive path in $archive: '$raw_name'" >&2
+              return 1
+            fi
+            if [[ "$raw_name" == /* || "$raw_name" == ./* || "$raw_name" == "." || "$raw_name" == *//* ]]; then
+              echo "Unsafe archive path in $archive: '$raw_name'" >&2
+              return 1
+            fi
+            if [[ "$is_dir" == "0" && "$raw_name" == */ ]]; then
+              echo "Regular file ends with '/' in $archive: '$raw_name'" >&2
+              return 1
+            fi
+            name="$raw_name"
+            if [[ "$is_dir" == "1" && "$name" == */ ]]; then
+              name="${name%/}"
+            fi
+            IFS='/' read -r -a parts <<< "$name"
+            for part in "${parts[@]}"; do
+              if [[ -z "$part" || "$part" == "." || "$part" == ".." || "$part" == ".DS_Store" || "$part" == ._* ]]; then
+                echo "Unsafe or unwanted archive path in $archive: '$raw_name'" >&2
+                return 1
+              fi
+            done
+            if [[ "$is_dir" == "1" && "$name" != "scripts" ]]; then
+              echo "Unexpected directory in $archive: '$raw_name'" >&2
+              return 1
+            fi
+            printf '%s\n' "$name"
+          }
+
+          verify_archive() {
+            local archive="$1"
+            local binary_name="$2"
+            {
+              printf '%s\n' "$binary_name" "LICENSE"
+              for rel in "${TRACKED_SCRIPTS[@]}"; do
+                printf '%s\n' "$rel"
+              done
+            } | LC_ALL=C sort -u > "$VERIFY_TMP/expected.txt"
+            : > "$VERIFY_TMP/seen.txt"
+            : > "$VERIFY_TMP/actual.txt"
+
+            if [[ "$archive" == *.tar.gz ]]; then
+              tar -tvzf "$archive" > "$VERIFY_TMP/tar_v.txt"
+              tar -tzf "$archive" > "$VERIFY_TMP/tar_l.txt"
+              local saw_scripts_dir=0 verb_line raw_name mode kind norm_name expected_mode bin_size
+              exec 3< "$VERIFY_TMP/tar_v.txt"
+              exec 4< "$VERIFY_TMP/tar_l.txt"
+              while IFS= read -r verb_line <&3 && IFS= read -r raw_name <&4; do
+                mode="${verb_line%% *}"
+                kind="${mode:0:1}"
+                if [[ "$kind" == "d" ]]; then
+                  norm_name="$(validate_member_path "$archive" "$raw_name" 1)"
+                  saw_scripts_dir=1
+                  if [[ "$mode" != "drwxr-xr-x" ]]; then
+                    echo "Expected 0755 directory mode on $norm_name in $archive, got $mode" >&2
+                    return 1
+                  fi
+                  printf '%s\n' "$norm_name" >> "$VERIFY_TMP/seen.txt"
+                elif [[ "$kind" == "-" ]]; then
+                  norm_name="$(validate_member_path "$archive" "$raw_name" 0)"
+                  if [[ "$norm_name" == "LICENSE" ]]; then
+                    expected_mode="-rw-r--r--"
+                  else
+                    expected_mode="-rwxr-xr-x"
+                  fi
+                  if [[ "$mode" != "$expected_mode" ]]; then
+                    echo "Expected mode $expected_mode on $norm_name in $archive, got $mode" >&2
+                    return 1
+                  fi
+                  printf '%s\n' "$norm_name" >> "$VERIFY_TMP/seen.txt"
+                  printf '%s\n' "$norm_name" >> "$VERIFY_TMP/actual.txt"
+                else
+                  echo "Unsupported tar entry type ($mode) in $archive: '$raw_name'" >&2
+                  return 1
+                fi
+              done
+              if IFS= read -r _ <&3 || IFS= read -r _ <&4; then
+                echo "Mismatched tar listing line counts in $archive" >&2
+                return 1
+              fi
+              exec 3<&-
+              exec 4<&-
+              if (( !saw_scripts_dir )); then
+                echo "Missing scripts/ directory entry in $archive" >&2
+                return 1
+              fi
+              bin_size="$(tar -xOzf "$archive" "$binary_name" | wc -c | tr -d '[:space:]')"
+              (( bin_size > 0 )) || { echo "Empty binary $binary_name in $archive" >&2; return 1; }
+              for rel in LICENSE "${TRACKED_SCRIPTS[@]}"; do
+                tar -xOzf "$archive" "$rel" > "$VERIFY_TMP/extracted"
+                test -s "$VERIFY_TMP/extracted" || { echo "Empty file $rel in $archive" >&2; return 1; }
+                if LC_ALL=C grep -q $'\r' "$VERIFY_TMP/extracted"; then
+                  echo "CRLF/CR byte found in $rel in $archive" >&2
+                  return 1
+                fi
+                cmp -s "$VERIFY_TMP/extracted" "$VERIFY_TMP/ref/$rel" || { echo "Content mismatch for $rel in $archive" >&2; return 1; }
+              done
+            elif [[ "$archive" == *.zip ]]; then
+              local is_dir entry_size is_sym raw_name norm_name
+              7z l -slt "$archive" | awk '
+                BEGIN { in_entries = 0; path = ""; folder = ""; size = ""; attrs = ""; sym = "" }
+                function emit() {
+                  if (path != "") {
+                    is_sym = (sym != "" || attrs ~ /(^|[[:space:]])l/) ? "1" : "0"
+                    printf "%s|%s|%s|%s\n", (folder == "+" ? "1" : "0"), (size == "" ? "0" : size), is_sym, path
+                  }
+                  path = ""; folder = ""; size = ""; attrs = ""; sym = ""
+                }
+                {
+                  sub(/\r$/, "")
+                  if (!in_entries) {
+                    if ($0 == "----------") { in_entries = 1 }
+                    next
+                  }
+                  if ($0 == "") { emit(); next }
+                  if (index($0, "Path = ") == 1) { path = substr($0, 8) }
+                  else if (index($0, "Folder = ") == 1) { folder = substr($0, 10) }
+                  else if (index($0, "Size = ") == 1) { size = substr($0, 8) }
+                  else if (index($0, "Attributes = ") == 1) { attrs = substr($0, 14) }
+                  else if (index($0, "Symbolic Link = ") == 1) { sym = substr($0, 17) }
+                }
+                END { emit() }
+              ' > "$VERIFY_TMP/zip_entries.psv"
+              while IFS='|' read -r is_dir entry_size is_sym raw_name; do
+                if [[ "$is_sym" == "1" ]]; then
+                  echo "Unsupported symlink entry in $archive: '$raw_name'" >&2
+                  return 1
+                fi
+                norm_name="$(validate_member_path "$archive" "$raw_name" "$is_dir")"
+                printf '%s\n' "$norm_name" >> "$VERIFY_TMP/seen.txt"
+                if [[ "$is_dir" == "0" ]]; then
+                  (( entry_size > 0 )) || { echo "Empty file $norm_name in $archive" >&2; return 1; }
+                  printf '%s\n' "$norm_name" >> "$VERIFY_TMP/actual.txt"
+                fi
+              done < "$VERIFY_TMP/zip_entries.psv"
+              for rel in LICENSE "${TRACKED_SCRIPTS[@]}"; do
+                7z x -so -bd "$archive" "$rel" > "$VERIFY_TMP/extracted"
+                test -s "$VERIFY_TMP/extracted" || { echo "Empty file $rel in $archive" >&2; return 1; }
+                if LC_ALL=C grep -q $'\r' "$VERIFY_TMP/extracted"; then
+                  echo "CRLF/CR byte found in $rel in $archive" >&2
+                  return 1
+                fi
+                cmp -s "$VERIFY_TMP/extracted" "$VERIFY_TMP/ref/$rel" || { echo "Content mismatch for $rel in $archive" >&2; return 1; }
+              done
+            else
+              echo "Unsupported archive suffix: $archive" >&2
+              return 1
+            fi
+
+            if [[ -n "$(LC_ALL=C sort "$VERIFY_TMP/seen.txt" | uniq -d)" ]]; then
+              echo "Duplicate archive entries in $archive" >&2
+              return 1
+            fi
+            LC_ALL=C sort "$VERIFY_TMP/actual.txt" > "$VERIFY_TMP/actual_sorted.txt"
+            if ! cmp -s "$VERIFY_TMP/expected.txt" "$VERIFY_TMP/actual_sorted.txt"; then
+              echo "Unexpected archive contents in $archive:" >&2
+              diff -u "$VERIFY_TMP/expected.txt" "$VERIFY_TMP/actual_sorted.txt" >&2 || true
+              return 1
+            fi
+          }
+
           for name in "${NAMES[@]}"; do
             if command -v sha256sum >/dev/null 2>&1; then
               DIGEST="$(sha256sum "dist/$name" | awk '{print tolower($1)}')"
@@ -569,6 +972,11 @@ jobs:
             if ! cmp -s <(printf '%s  %s\n' "$DIGEST" "$name") "dist/${name}.sha256"; then
               echo "Checksum mismatch: $name" >&2
               exit 1
+            fi
+            if [[ "$name" == *.zip ]]; then
+              verify_archive "dist/$name" "cncli.exe"
+            else
+              verify_archive "dist/$name" "cncli"
             fi
           done
           {

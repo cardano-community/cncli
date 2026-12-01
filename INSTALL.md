@@ -22,11 +22,18 @@ sha256sum --check "${archive}.sha256"
 gh attestation verify "$archive" --repo cardano-community/cncli
 mkdir unpacked
 tar xzf "$archive" -C unpacked
+test -s ./unpacked/LICENSE
+test -x ./unpacked/scripts/cncli-leaderlog.sh
+test -x ./unpacked/scripts/cncli-sendslots.sh
+for helper in ./unpacked/scripts/*.sh; do
+  test -f "$helper" && test -x "$helper"
+  bash -n "$helper"
+done
 ./unpacked/cncli --version
 ./unpacked/cncli --help
 ```
 
-Before replacement, preserve the previous binary and a backend-consistent database backup. Stop the services during backup/replacement: for SQLite, use its backup API or copy all database state only after every writer has stopped; for redb, stop all users before copying. Never copy/unlock a live redb file. Review storage/nonce changes and rehearse backup/restore on disposable data first. Read the [storage schema upgrade notes](#storage-schema-upgrades) before opening an existing SQLite or redb database.
+Before replacement, preserve the previous binary, any installed helper scripts, and a backend-consistent database backup. Stop the services during backup/replacement: for SQLite, use its backup API or copy all database state only after every writer has stopped; for redb, stop all users before copying. Never copy/unlock a live redb file. Review storage/nonce changes and rehearse backup/restore on disposable data first. Read the [storage schema upgrade notes](#storage-schema-upgrades) before opening an existing SQLite or redb database.
 
 ```bash
 sudo systemctl stop cncli-leaderlog.timer cncli-leaderlog.service cncli-sync.service cncli-sendtip.service
@@ -36,12 +43,20 @@ if test -e /usr/local/bin/cncli; then
 fi
 sudo install -o root -g root -m 0755 ./unpacked/cncli /usr/local/bin/cncli.new
 sudo mv /usr/local/bin/cncli.new /usr/local/bin/cncli
+for helper in ./unpacked/scripts/*.sh; do
+  helper_name=$(basename "$helper")
+  if test -e "/usr/local/bin/${helper_name}"; then
+    sudo cp -p "/usr/local/bin/${helper_name}" "/usr/local/bin/${helper_name}.previous.${version}"
+    sudo install -o root -g root -m 0755 "$helper" "/usr/local/bin/${helper_name}.new"
+    sudo mv "/usr/local/bin/${helper_name}.new" "/usr/local/bin/${helper_name}"
+  fi
+done
 sudo systemctl start cncli-sync.service cncli-sendtip.service
 ```
 
 After the initial migration completes and sync catches up, require a successful `cncli status` with your database/genesis arguments before running `sudo systemctl start cncli-leaderlog.timer`.
 
-For a first install, create the units below before starting them; omit the stop step if they do not exist. Opening the database can automatically migrate it; restoring a backup is a separate operator action. A verified attestation identifies build provenance, not source correctness or bit-reproducibility. Older releases without attestations do not satisfy this staged verification procedure.
+For a first install, create the units below before starting them; omit the stop step if they do not exist. Opening the database can automatically migrate it; restoring a backup is a separate operator action. A verified attestation identifies build provenance, not source correctness or bit-reproducibility. Older releases without attestations or bundled `LICENSE` and `scripts/` do not satisfy this staged verification procedure.
 
 ### Storage schema upgrades
 
@@ -199,7 +214,16 @@ sudo install -d -o cncli-sync -g cncli-db -m 2770 /var/lib/cncli
 sudo install -d -o root -g root -m 0755 /etc/cncli
 sudo install -d -o cncli-leaderlog -g cncli-leaderlog -m 0700 /var/lib/cncli-leaderlog /var/log/cncli-leaderlog
 sudo apt-get install -y jq
-sudo install -o root -g root -m 0755 scripts/cncli-leaderlog.sh scripts/cncli-sendslots.sh /usr/local/bin/
+unset scripts_dir
+if test -d ./unpacked/scripts; then
+  scripts_dir=./unpacked/scripts
+elif test -d scripts; then
+  scripts_dir=scripts
+fi
+sudo install -o root -g root -m 0755 \
+  "${scripts_dir:?Run from the staged release directory (./unpacked/scripts) or source checkout (scripts)}/cncli-leaderlog.sh" \
+  "${scripts_dir}/cncli-sendslots.sh" \
+  /usr/local/bin/
 ```
 
 Install your operator-owned inputs (substitute real source paths; do not place credentials on the command line). Executables, including `cardano-node` and `cardano-cli`, remain root:root 0755. Existing database files and SQLite sidecars must be cncli-sync:cncli-db and 0660, changed only while writers are stopped.
