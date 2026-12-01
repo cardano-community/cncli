@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use pallas_network::facades::{KeepAliveHandle, KeepAliveLoop, PeerServer};
+use pallas_network::facades::{KeepAliveHandle, KeepAliveLoop, PeerServer, DEFAULT_HANDSHAKE_TIMEOUT};
 use pallas_network::miniprotocols::chainsync::{ClientRequest, HeaderContent, N2NServer, Tip};
 use pallas_network::miniprotocols::{Point, MAINNET_MAGIC};
 use pallas_network::multiplexer::RunningPlexer;
@@ -446,9 +446,10 @@ async fn accepted_and_rejected_ping_use_real_handshake() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let child = ping(port);
-        let peer = bounded(PeerServer::accept(
+        let peer = bounded(PeerServer::accept_with_timeout(
             &listener,
             if accepted { MAINNET_MAGIC } else { MAINNET_MAGIC + 1 },
+            DEFAULT_HANDSHAKE_TIMEOUT,
         ))
         .await;
         let output = child.output().await;
@@ -646,7 +647,13 @@ struct Peer {
 }
 impl Peer {
     async fn accept(listener: &TcpListener) -> Self {
-        let peer = bounded(PeerServer::accept(listener, MAINNET_MAGIC)).await.unwrap();
+        let peer = bounded(PeerServer::accept_with_timeout(
+            listener,
+            MAINNET_MAGIC,
+            DEFAULT_HANDSHAKE_TIMEOUT,
+        ))
+        .await
+        .unwrap();
         Self {
             chain: peer.chainsync,
             plexer: peer.plexer,
