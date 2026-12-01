@@ -58,12 +58,14 @@ cargo clippy --locked --release --all-targets -- -D warnings  # alias: cargo lin
 cargo test --locked --release # alias: cargo test-release
 ```
 
-Offline loopback test parity (isolated to `lo` on Linux when `unshare --net` is permitted, or `cargo test --locked --offline` otherwise):
+`Cargo.toml` sets `opt-level = 2` for `[profile.dev.package."*"]` and `[profile.test]` while keeping `debug-assertions` and `overflow-checks` enabled, so `cargo test --locked` runs the `PreparedVrf` and `LeaderThreshold` schedule suites without unoptimized `dev` slowdowns.
+
+Offline loopback test parity (on Linux, CI prebuilds the `release` test suite and runs it once offline inside a loopback-only network namespace):
 
 ```bash
-cargo fetch --locked
-unshare --user --map-root-user --net bash -c 'ip link set lo up; exec cargo test --locked --offline'
-# Or without network namespace privileges:
+cargo test --locked --release --no-run --target x86_64-unknown-linux-gnu
+sudo unshare --net bash -c 'ip link set lo up; exec sudo -u "$1" env PATH="$2" RUSTUP_HOME="$3" CARGO_HOME="$4" CARGO_INCREMENTAL=0 cargo test --locked --release --offline --target x86_64-unknown-linux-gnu' bash "$(id -un)" "$PATH" "${RUSTUP_HOME:-$HOME/.rustup}" "${CARGO_HOME:-$HOME/.cargo}"
+# Or in a rootless user namespace / without network namespace privileges:
 cargo test --locked --offline # alias: cargo test-offline
 ```
 

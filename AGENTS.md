@@ -53,7 +53,7 @@ cargo clippy --locked --release --all-targets -- -D warnings
 cargo test --locked --release
 ```
 
-Note: Full-epoch 432,000-slot VRF and `dashu-int` schedule tests in `--lib` are CPU-intensive in unoptimized debug builds; compile and run full suites with `--release`, or target fast integration suites directly during iteration:
+Note: `Cargo.toml` sets `opt-level = 2` for `[profile.dev.package."*"]` and `[profile.test]` while keeping `debug-assertions` and `overflow-checks` enabled, so local `cargo test --locked` runs the full-epoch 432,000-slot VRF and `dashu-int` schedule tests at optimized speed without disabling integer bounds checks. You can also target fast integration suites directly during iteration:
 
 ```bash
 cargo test --locked --test cli_outcomes --test sign_verify
@@ -82,11 +82,17 @@ CC_aarch64_unknown_linux_musl=musl-gcc cargo build --locked --release --target a
 
 ### Offline Loopback Test Suite
 
-When Linux network namespaces are available, CI also runs the offline loopback test suite:
+On `x86_64-unknown-linux-gnu`, CI prebuilds the `release` test targets online and executes the full suite once offline inside an isolated loopback-only network namespace (`CARGO_INCREMENTAL=0` avoids recompilation inside the namespace):
 
 ```bash
-cargo fetch --locked
-sudo unshare --net bash -c 'ip link set lo up; exec sudo -u "$1" env PATH="$2" RUSTUP_HOME="$3" CARGO_HOME="$4" cargo test --locked --offline' bash "$(id -un)" "$PATH" "$HOME/.rustup" "$HOME/.cargo"
+cargo test --locked --release --no-run --target x86_64-unknown-linux-gnu
+sudo unshare --net bash -c 'ip link set lo up; exec sudo -u "$1" env PATH="$2" RUSTUP_HOME="$3" CARGO_HOME="$4" CARGO_INCREMENTAL=0 cargo test --locked --release --offline --target x86_64-unknown-linux-gnu' bash "$(id -un)" "$PATH" "${RUSTUP_HOME:-$HOME/.rustup}" "${CARGO_HOME:-$HOME/.cargo}"
+```
+
+In rootless environments where `sudo unshare --net` is unavailable:
+
+```bash
+unshare --user --map-root-user --net bash -c 'ip link set lo up; env PATH="$PATH" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" CARGO_INCREMENTAL=0 cargo test --locked --release --offline --target x86_64-unknown-linux-gnu'
 ```
 
 ### Release Binary Build and Smoke Verification
