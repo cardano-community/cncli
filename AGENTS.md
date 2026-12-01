@@ -99,6 +99,46 @@ target/release/cncli --help
 
 The repository currently tracks zero Git submodules (`.gitmodules` is absent and `git ls-files --stage` contains zero mode-`160000` gitlinks). CI enforces consistency between `.gitmodules` and mode-`160000` index entries on every run.
 
+## Binary `--version` and Git Reference Parity
+
+`src/main.rs` formats `cncli --version` via `built_info::version()` as:
+
+```text
+cncli v<PKG_VERSION> <<GIT_COMMIT_HASH_SHORT>> (<TARGET>)
+```
+
+- `build.rs` watches existing `.git` reference files (`HEAD`, `packed-refs`, `logs/HEAD`, and symbolic `HEAD` ref paths across standard `.git` directories and git worktrees) so incremental rebuilds update `<GIT_COMMIT_HASH_SHORT>` whenever `HEAD` moves, while skipping missing paths for tarball and packed-ref builds.
+- Verify the built binary reports the exact `Cargo.toml` version, target triple, and current `HEAD` commit prefix:
+
+```bash
+TARGET=x86_64-unknown-linux-gnu
+PROJECT_VERSION="$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "cncli") | .version')"
+HEAD_SHA="$(git rev-parse HEAD | tr '[:upper:]' '[:lower:]')"
+ACTUAL="$(target/release/cncli --version)"
+EXPECTED_PREFIX="cncli v${PROJECT_VERSION} <"
+EXPECTED_SUFFIX="> (${TARGET})"
+[[ "$ACTUAL" == "${EXPECTED_PREFIX}"*"${EXPECTED_SUFFIX}" ]]
+SHORT_SHA="${ACTUAL#"$EXPECTED_PREFIX"}"
+SHORT_SHA="${SHORT_SHA%"$EXPECTED_SUFFIX"}"
+[[ "$SHORT_SHA" =~ ^[0-9a-f]{7,40}$ && "$HEAD_SHA" == "${SHORT_SHA}"* ]]
+```
+
+## Release Tag and Pre-Release Parity
+
+- Every `v*` release tag (`refs/tags/v*`) **must** match `[package].version` in `Cargo.toml` exactly: `GITHUB_REF_NAME == "v${version}"`.
+  - Stable example: tag `v6.8.3` requires `version = "6.8.3"`, producing `cncli-6.8.3-<label>-<target>.(tar.gz|zip)` to match `INSTALL.md` download URLs (`releases/download/v${version}/cncli-${version}-...`).
+  - Pre-release example: tag `v6.9.0-alpha.1` requires `version = "6.9.0-alpha.1"`, producing `cncli-6.9.0-alpha.1-<label>-<target>.(tar.gz|zip)`.
+- CI enforces tag/version parity in `Smoke built artifact`, `Package`, and `Verify complete artifact set and checksums` before creating archives, generating provenance attestations, or publishing releases.
+- Any `vX.Y.Z-<prerelease>` tag (`contains(github.ref_name, '-')`) is automatically marked as a GitHub pre-release.
+
+Before pushing or tagging a release `TAG=vX.Y.Z` (or `vX.Y.Z-<prerelease>`), verify parity locally:
+
+```bash
+TAG=v6.8.3
+EXPECTED="v$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "cncli") | .version')"
+test "$TAG" = "$EXPECTED"
+```
+
 ## Leaderlog CLI Schedule Verifier
 
 `tests/leaderlog_verifier.rs` (`--test leaderlog_verifier`, `harness = false`) verifies `cncli leaderlog` schedules, JSON output contracts, SQLite persistence, and Blake2b-256 slot hashes against the committed node-oracle fixtures in `tests/data/leaderlog/node-schedules.json`.
