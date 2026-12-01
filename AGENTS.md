@@ -107,14 +107,41 @@ CI runs a parallel `lint` job pinning:
 - **actionlint**: `v1.7.12` (run with `shellcheck` on `PATH` so embedded workflow `run:` scripts are checked)
 
 ```bash
-shellcheck scripts/*.sh
+shellcheck .githooks/* scripts/*.sh
 actionlint .github/workflows/ci.yml
 ```
 
-### Lint Guardrails
+## Git Hooks & Local Verification (`scripts/verify-local.sh`)
 
+Activate the tracked repository hooks once per clone using native Git configuration:
+
+```bash
+git config core.hooksPath .githooks
+```
+
+`.githooks/pre-commit` runs `scripts/verify-local.sh --staged` under `set -Eeuo pipefail` and blocks commits with formatting, lint, lockfile, line-ending, missing-newline, merge-marker, or shebang/permission defects. Both `.githooks/pre-commit` and `scripts/verify-local.sh` fail closed when any required tool (`git`, `cargo`, `rustc`, `shellcheck`, `actionlint`, `rustfmt`, `clippy`) is missing.
+
+- **Pre-commit / staged lint gate**: `scripts/verify-local.sh --staged`
+- **Full CI parity gate**: `scripts/verify-local.sh --ci` (adds `cargo test --locked --release` and offline loopback-isolated tests)
+
+### Cargo Aliases
+
+`.cargo/config.toml` defines aliases matching `.github/workflows/ci.yml` alongside `[target.x86_64-pc-windows-msvc]`:
+
+| Alias | Underlying Command |
+| --- | --- |
+| `cargo fmt-check` | `cargo fmt --all -- --check` |
+| `cargo check-locked` | `cargo check --locked` |
+| `cargo lint` | `cargo clippy --locked --release --all-targets -- -D warnings` |
+| `cargo test-release` | `cargo test --locked --release` |
+| `cargo test-offline` | `cargo test --locked --offline` |
+
+### Repository Hygiene & Lint Guardrails
+
+- **Line endings & binaries**: `.gitattributes` enforces `* text=auto eol=lf` for all text files and `binary` (`-text`) for `*.png` and `*.gz` fixtures. Every tracked text file must end with a single LF (`\n`) and contain zero CR (`\r`) bytes.
+- **Executable scripts**: Every tracked `100755` file must start with a valid `#!` interpreter shebang, and every tracked script with a `#!` interpreter shebang must carry mode `100755`.
 - All linters run in strict mode and fail CI on any non-zero exit code; Clippy runs with `--all-targets -- -D warnings` across every build target.
-- Fix root causes instead of adding `# shellcheck disable=...` directives or `#[allow(...)]` attributes to suppress warnings.
+- Never bypass hooks with `--no-verify` or add `# shellcheck disable=...` directives or `#[allow(...)]` attributes to suppress warnings — fix root causes instead.
 - Pin third-party GitHub Actions by full 40-character commit SHA and verify SHA-256 digests for downloaded archives in workflows.
 - Preserve existing external configuration variable names in `scripts/cncli-leaderlog.sh` (such as `saveToPostgres` and `useScriptLogging`) for compatibility with deployed `/etc/cncli/leaderlog.env` files.
 

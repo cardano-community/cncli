@@ -1,2 +1,9 @@
 [target.x86_64-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static"]
+
+[alias]
+fmt-check = ["fmt", "--all", "--", "--check"]
+check-locked = ["check", "--locked"]
+lint = ["clippy", "--locked", "--release", "--all-targets", "--", "-D", "warnings"]
+test-release = ["test", "--locked", "--release"]
+test-offline = ["test", "--locked", "--offline"]
