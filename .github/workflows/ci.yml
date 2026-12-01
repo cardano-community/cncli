@@ -251,13 +251,41 @@ jobs:
         env:
           TARGET: ${{ matrix.job.target }}
           USE_CROSS: ${{ matrix.job.use-cross }}
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          GITHUB_SHA: ${{ github.sha }}
         run: |
           TARGET=${TARGET%$'\r'}
           USE_CROSS=${USE_CROSS%$'\r'}
+          GITHUB_REF=${GITHUB_REF%$'\r'}
+          GITHUB_REF_NAME=${GITHUB_REF_NAME%$'\r'}
+          GITHUB_SHA="$(printf '%s' "${GITHUB_SHA%$'\r'}" | tr '[:upper:]' '[:lower:]')"
           BINARY="target/${TARGET}/release/cncli"
           if [[ "$TARGET" == *-pc-windows-* ]]; then BINARY+=".exe"; fi
-          "$BINARY" --version
+          VERSION_OUTPUT="$("$BINARY" --version | tr -d '\r')"
+          printf '%s\n' "$VERSION_OUTPUT"
           "$BINARY" --help
+          PROJECT_VERSION="$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "cncli") | .version' | tr -d '\r')"
+          EXPECTED_PREFIX="cncli v${PROJECT_VERSION} <"
+          EXPECTED_SUFFIX="> (${TARGET})"
+          if [[ "$VERSION_OUTPUT" != "${EXPECTED_PREFIX}"*"${EXPECTED_SUFFIX}" ]]; then
+            printf "Unexpected --version output: '%s' (expected 'cncli v%s <SHORT_SHA> (%s)')\n" "$VERSION_OUTPUT" "$PROJECT_VERSION" "$TARGET" >&2
+            exit 1
+          fi
+          SHORT_SHA="${VERSION_OUTPUT#"$EXPECTED_PREFIX"}"
+          SHORT_SHA="${SHORT_SHA%"$EXPECTED_SUFFIX"}"
+          if [[ ! "$SHORT_SHA" =~ ^[0-9a-f]{7,40}$ ]]; then
+            printf "Unexpected commit hash in --version output: '%s'\n" "$VERSION_OUTPUT" >&2
+            exit 1
+          fi
+          if [[ "$GITHUB_SHA" != "${SHORT_SHA}"* ]]; then
+            printf "Binary commit '%s' does not prefix GITHUB_SHA '%s'\n" "$SHORT_SHA" "$GITHUB_SHA" >&2
+            exit 1
+          fi
+          if [[ "$GITHUB_REF" == refs/tags/v* && "$GITHUB_REF_NAME" != "v${PROJECT_VERSION}" ]]; then
+            printf "Release tag '%s' does not match Cargo.toml version 'v%s'\n" "$GITHUB_REF_NAME" "$PROJECT_VERSION" >&2
+            exit 1
+          fi
           if [[ "$USE_CROSS" == "true" ]]; then
             VERIFIER_TARGET="x86_64-unknown-linux-gnu"
           else
@@ -276,12 +304,22 @@ jobs:
           TARGET: ${{ matrix.job.target }}
           LABEL: ${{ matrix.job.label }}
           EXPECTED_CHANNEL: ${{ steps.toolchain.outputs.channel }}
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
         run: |
+          TARGET=${TARGET%$'\r'}
+          LABEL=${LABEL%$'\r'}
+          GITHUB_REF=${GITHUB_REF%$'\r'}
+          GITHUB_REF_NAME=${GITHUB_REF_NAME%$'\r'}
           META_LINE="$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "cncli") | "\(.name) \(.version) \(.rust_version // "")"' | tr -d '\r')"
           read -r PROJECT_NAME PROJECT_VERSION PROJECT_RUST_VERSION <<< "$META_LINE"
           test -n "$PROJECT_NAME" && test -n "$PROJECT_VERSION"
           if [[ "$PROJECT_RUST_VERSION" != "$EXPECTED_CHANNEL" ]]; then
             echo "Expected cncli rust_version ${EXPECTED_CHANNEL}, got: ${PROJECT_RUST_VERSION}" >&2
+            exit 1
+          fi
+          if [[ "$GITHUB_REF" == refs/tags/v* && "$GITHUB_REF_NAME" != "v${PROJECT_VERSION}" ]]; then
+            printf 'Release tag %s does not match Cargo.toml version v%s\n' "$GITHUB_REF_NAME" "$PROJECT_VERSION" >&2
             exit 1
           fi
           if [[ "$TARGET" == *-pc-windows-* ]]; then PKG_SUFFIX=".zip"; else PKG_SUFFIX=".tar.gz"; fi
@@ -395,12 +433,19 @@ jobs:
         shell: bash
         env:
           EXPECTED_CHANNEL: ${{ steps.toolchain.outputs.channel }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
         run: |
           META_LINE="$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "cncli") | "\(.name) \(.version) \(.rust_version // "")"' | tr -d '\r')"
           read -r PROJECT_NAME PROJECT_VERSION PROJECT_RUST_VERSION <<< "$META_LINE"
           test -n "$PROJECT_NAME" && test -n "$PROJECT_VERSION"
           if [[ "$PROJECT_RUST_VERSION" != "$EXPECTED_CHANNEL" ]]; then
             echo "Unexpected cncli rust_version: expected ${EXPECTED_CHANNEL}, got ${PROJECT_RUST_VERSION}" >&2
+            exit 1
+          fi
+          REF_NAME="${GITHUB_REF_NAME%$'\r'}"
+          EXPECTED_TAG="v${PROJECT_VERSION}"
+          if [[ "$REF_NAME" != "$EXPECTED_TAG" ]]; then
+            printf "Release tag mismatch: GITHUB_REF_NAME='%s', expected '%s'\n" "$REF_NAME" "$EXPECTED_TAG" >&2
             exit 1
           fi
           NAMES=(
@@ -491,7 +536,7 @@ jobs:
         uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3
         with:
           fail_on_unmatched_files: true
-          prerelease: ${{ contains(github.ref, 'alpha') || contains(github.ref, 'beta') || contains(github.ref, 'rc') }}
+          prerelease: ${{ contains(github.ref_name, '-') }}
           files: |
             ${{ steps.verified.outputs.archives }}
             dist/*.sha256
