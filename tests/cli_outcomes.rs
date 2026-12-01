@@ -940,3 +940,165 @@ async fn reconnect_intersection_orphans_stale_suffix_before_forward_data() {
         validate(&db, &headers[2], "orphaned").await;
     }
 }
+
+#[tokio::test]
+async fn cli_version_host_short_flag_and_env_contracts() {
+    let version_out = run(&["--version"]).await;
+    assert!(version_out.status.success());
+    let version_text = String::from_utf8(version_out.stdout).unwrap();
+    let version_line = version_text.trim_end();
+    let expected_prefix = format!("cncli v{} <", env!("CARGO_PKG_VERSION"));
+    assert!(version_line.starts_with(&expected_prefix), "version={version_line}");
+    assert!(version_line.ends_with(')'), "version={version_line}");
+    assert!(version_line.contains("> ("), "version={version_line}");
+
+    for sub in ["ping", "dump-block", "sync"] {
+        let help_out = run(&[sub, "--help"]).await;
+        assert!(help_out.status.success(), "{sub} --help failed");
+        let help_text = String::from_utf8(help_out.stdout).unwrap();
+        assert!(help_text.contains("-h, --host"), "{sub} help={help_text}");
+        assert!(help_text.contains("--help"), "{sub} help={help_text}");
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed_port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let port_str = closed_port.to_string();
+
+    let ping_body = error(&run(&["ping", "-h", "127.0.0.1", "-p", &port_str, "-t", "1"]).await);
+    assert_eq!(ping_body["host"], "127.0.0.1");
+    assert_eq!(ping_body["port"], closed_port);
+
+    error(
+        &run(&[
+            "dump-block",
+            "-h",
+            "127.0.0.1",
+            "-p",
+            &port_str,
+            "--intersect-slot",
+            "1",
+            "--intersect-hash",
+            "00",
+        ])
+        .await,
+    );
+
+    let dir = FixtureDir::new();
+    let sync_db = dir.0.join("host-short.db");
+    error(
+        &run(&[
+            "sync",
+            "-h",
+            "127.0.0.1",
+            "-p",
+            &port_str,
+            "-d",
+            sync_db.to_str().unwrap(),
+            "--no-service",
+        ])
+        .await,
+    );
+
+    for args in [
+        vec![
+            "leaderlog",
+            "--byron-genesis",
+            "byron.json",
+            "--shelley-genesis",
+            "shelley.json",
+            "--pool-stake",
+            "1",
+            "--active-stake",
+            "10",
+            "--pool-id",
+            "pool",
+            "--pool-vrf-skey",
+            "vrf.skey",
+        ],
+        vec![
+            "sendslots",
+            "--byron-genesis",
+            "byron.json",
+            "--shelley-genesis",
+            "shelley.json",
+        ],
+        vec![
+            "status",
+            "--byron-genesis",
+            "byron.json",
+            "--shelley-genesis",
+            "shelley.json",
+        ],
+        vec![
+            "nonce",
+            "--byron-genesis",
+            "byron.json",
+            "--shelley-genesis",
+            "shelley.json",
+        ],
+    ] {
+        let mut cmd = cli();
+        cmd.args(&args).env("SHELLEY_TRANS_EPOCH", "not-a-u64");
+        let out = Process::spawn(&mut cmd).output().await;
+        assert_eq!(out.status.code(), Some(2), "args={args:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("--shelley-transition-epoch"),
+            "subcommand={} stderr={stderr}",
+            args[0]
+        );
+    }
+
+    let status_db = dir.0.join("env-status.db");
+    let headers = chain();
+    seed(&status_db, false, &headers).await;
+    let byron = dir.0.join("byron.json");
+    let shelley = dir.0.join("shelley.json");
+    let start = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() - headers[2].slot - 10;
+    fs::write(
+        &byron,
+        serde_json::to_vec(&serde_json::json!({
+            "startTime": start,
+            "protocolConsts": {"k": 1},
+            "blockVersionData": {"slotDuration": "1000"}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        &shelley,
+        r#"{"activeSlotsCoeff":0.05,"networkMagic":42,"slotLength":1,"epochLength":1000}"#,
+    )
+    .unwrap();
+    let mut status_cmd = cli();
+    status_cmd
+        .args([
+            "status",
+            "--db",
+            status_db.to_str().unwrap(),
+            "--byron-genesis",
+            byron.to_str().unwrap(),
+            "--shelley-genesis",
+            shelley.to_str().unwrap(),
+        ])
+        .env("SHELLEY_TRANS_EPOCH", "0");
+    let status_out = Process::spawn(&mut status_cmd).output().await;
+    assert!(
+        status_out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&status_out.stderr)
+    );
+    assert_eq!(json(&status_out), serde_json::json!({"status": "ok"}));
+
+    let mut help_cmd = cli();
+    help_cmd
+        .args(["sendslots", "--help"])
+        .env("OVERRIDE_TIME", "secret-override-timestamp");
+    let sendslots_help = Process::spawn(&mut help_cmd).output().await;
+    assert!(sendslots_help.status.success());
+    let sendslots_help_text = String::from_utf8(sendslots_help.stdout).unwrap();
+    assert!(!sendslots_help_text.contains("override-time"));
+    assert!(!sendslots_help_text.contains("OVERRIDE_TIME"));
+    assert!(!sendslots_help_text.contains("secret-override-timestamp"));
+}

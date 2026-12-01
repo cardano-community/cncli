@@ -4,7 +4,7 @@ use std::env::{set_var, var};
 use std::io::Write;
 use std::process;
 
-use structopt::StructOpt;
+use clap::Parser;
 
 use cncli::Command;
 
@@ -12,21 +12,26 @@ pub mod built_info {
     include!(concat!(env!("OUT_DIR"), "/built.rs"));
 
     pub fn version() -> &'static str {
-        Box::leak(Box::new(format!(
-            "v{} <{}> ({})",
-            PKG_VERSION,
-            GIT_COMMIT_HASH_SHORT.unwrap_or("unknown"),
-            TARGET
-        )))
+        static VERSION: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+            format!(
+                "v{} <{}> ({})",
+                PKG_VERSION,
+                GIT_COMMIT_HASH_SHORT.unwrap_or("unknown"),
+                TARGET
+            )
+        });
+        VERSION.as_str()
     }
 }
 
-#[derive(Debug, StructOpt)]
-#[structopt(
-    name = "cncli", about = "A community-built cardano-node CLI", version = built_info::version()
+#[derive(Debug, Parser)]
+#[command(
+    name = "cncli",
+    about = "A community-built cardano-node CLI",
+    version = built_info::version()
 )]
 struct Cli {
-    #[structopt(subcommand)]
+    #[command(subcommand)]
     cmd: Command,
 }
 
@@ -59,7 +64,7 @@ async fn main() {
     )
     .unwrap();
 
-    let args = Cli::from_args();
+    let args = Cli::parse();
     if let Err(error) = cncli::start(&args.cmd).await {
         if cncli::is_output_error(error.as_ref()) {
             let _ = writeln!(std::io::stderr().lock(), "Unable to write command result: {error}");
@@ -80,5 +85,23 @@ async fn main() {
         }
         // Do not wait for uncancellable resolver work during Tokio runtime destruction.
         process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory;
+
+    use super::{built_info, Cli};
+
+    #[test]
+    fn cli_command_passes_debug_assert_and_caches_version() {
+        Cli::command().debug_assert();
+
+        let first = built_info::version();
+        let second = built_info::version();
+        assert!(std::ptr::eq(first, second));
+        assert!(first.starts_with(&format!("v{} <", built_info::PKG_VERSION)));
+        assert!(first.ends_with(&format!("> ({})", built_info::TARGET)));
     }
 }
