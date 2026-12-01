@@ -45,5 +45,15 @@ zeroize = "1.9.1"
 rusqlite = { version = "0.40.2", features = ["hooks"] }
 tokio = { version = "1.53.1", features = ["test-util"] }
 
+[[test]]
+name = "leaderlog_verifier"
+path = "tests/leaderlog_verifier.rs"
+harness = false
+
+[[test]]
+name = "leaderlog_postgres_script"
+path = "tests/leaderlog_postgres_script.rs"
+harness = false
+
 [build-dependencies]
 built = { version = "0.8.1", features = ["git2"] }

@@ -15,12 +15,98 @@ jobs:
         job:
           - { os: ubuntu-22.04, label: ubuntu22, target: x86_64-unknown-linux-gnu }
           - { os: ubuntu-22.04, label: ubuntu22, target: x86_64-unknown-linux-musl, use-cross: true }
+          - { os: ubuntu-24.04-arm, label: ubuntu24, target: aarch64-unknown-linux-musl }
           - { os: macos-latest, label: macos, target: aarch64-apple-darwin }
           - { os: windows-latest, label: windows, target: x86_64-pc-windows-msvc }
     runs-on: ${{ matrix.job.os }}
     steps:
       - name: Checkout sources
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Check submodule consistency
+        if: ${{ matrix.job.target == 'x86_64-unknown-linux-gnu' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gitlinks=()
+          while IFS= read -r -d '' entry; do
+            mode="${entry%% *}"
+            path="${entry#*$'\t'}"
+            if [[ "$mode" == "160000" ]]; then
+              gitlinks+=("$path")
+            fi
+          done < <(git ls-files --stage -z)
+
+          configured=()
+          if [[ -L .gitmodules ]] || [[ -e .gitmodules && ! -f .gitmodules ]]; then
+            echo "error: .gitmodules must be a regular file when present" >&2
+            exit 1
+          fi
+          if [[ -f .gitmodules ]]; then
+            if ! git config --null --file .gitmodules --list >/dev/null; then
+              echo "error: .gitmodules has invalid git-config syntax" >&2
+              exit 1
+            fi
+            sections=()
+            path_sections=()
+            url_sections=()
+            while IFS= read -r -d '' record; do
+              key="${record%%$'\n'*}"
+              val="${record#*$'\n'}"
+              if [[ "$key" != submodule.*.* ]]; then
+                echo "error: invalid non-submodule key '$key' in .gitmodules" >&2
+                exit 1
+              fi
+              rest="${key#submodule.}"
+              prop="${rest##*.}"
+              sec="${rest%.*}"
+              sections+=("$sec")
+              if [[ "$prop" == "path" ]]; then
+                if [[ -z "$val" ]]; then
+                  echo "error: empty submodule path for '$sec' in .gitmodules" >&2
+                  exit 1
+                fi
+                path_sections+=("$sec")
+                configured+=("$val")
+              elif [[ "$prop" == "url" && -n "$val" ]]; then
+                url_sections+=("$sec")
+              fi
+            done < <(git config --null --file .gitmodules --list)
+            if [[ ${#configured[@]} -eq 0 || ${#url_sections[@]} -eq 0 ]]; then
+              echo "error: .gitmodules must define non-empty path and url for every submodule" >&2
+              exit 1
+            fi
+            mapfile -d '' -t unique_sections < <(printf '%s\0' "${sections[@]}" | LC_ALL=C sort -z -u)
+            mapfile -d '' -t unique_path_sections < <(printf '%s\0' "${path_sections[@]}" | LC_ALL=C sort -z -u)
+            mapfile -d '' -t unique_url_sections < <(printf '%s\0' "${url_sections[@]}" | LC_ALL=C sort -z -u)
+            mapfile -d '' -t unique_paths < <(printf '%s\0' "${configured[@]}" | LC_ALL=C sort -z -u)
+            if [[ ${#unique_sections[@]} -ne ${#path_sections[@]} ]] || [[ ${#unique_sections[@]} -ne ${#unique_path_sections[@]} ]] || [[ ${#unique_sections[@]} -ne ${#unique_url_sections[@]} ]] || [[ ${#unique_sections[@]} -ne ${#unique_paths[@]} ]]; then
+              echo "error: every submodule in .gitmodules must define a unique non-empty path and url" >&2
+              exit 1
+            fi
+            configured=("${unique_paths[@]}")
+          fi
+          if [[ ${#gitlinks[@]} -gt 0 ]]; then
+            mapfile -d '' -t gitlinks < <(printf '%s\0' "${gitlinks[@]}" | LC_ALL=C sort -z -u)
+          fi
+          if [[ ${#configured[@]} -ne ${#gitlinks[@]} ]]; then
+            echo "error: submodule mismatch between .gitmodules (${configured[*]:-<none>}) and index gitlinks (${gitlinks[*]:-<none>})" >&2
+            exit 1
+          fi
+          for i in "${!configured[@]}"; do
+            if [[ "${configured[$i]}" != "${gitlinks[$i]}" ]]; then
+              echo "error: submodule mismatch between .gitmodules (${configured[*]}) and index gitlinks (${gitlinks[*]})" >&2
+              exit 1
+            fi
+          done
+
+      - name: Install native musl build dependencies
+        if: ${{ matrix.job.target == 'aarch64-unknown-linux-musl' }}
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config musl-tools musl-dev zlib1g-dev jq
+          echo "CC_aarch64_unknown_linux_musl=musl-gcc" >> "$GITHUB_ENV"
 
       - name: Read pinned toolchain
         id: toolchain
@@ -74,15 +160,13 @@ jobs:
         shell: bash
         env:
           EXPECTED_CHANNEL: ${{ steps.toolchain.outputs.channel }}
-          TARGET: ${{ matrix.job.target }}
         run: |
           actual_rustc="$(unset RUSTUP_TOOLCHAIN && rustc -V | tr -d '\r')"
           if [[ "$actual_rustc" != "rustc ${EXPECTED_CHANNEL} "* ]]; then
             echo "Expected host rustc ${EXPECTED_CHANNEL}, got: ${actual_rustc}" >&2
             exit 1
           fi
-          if [[ "$TARGET" == *-pc-windows-* ]]; then PYTHON=python; else PYTHON=python3; fi
-          rust_version="$(unset RUSTUP_TOOLCHAIN && "$PYTHON" -c 'import json,subprocess; m=json.loads(subprocess.check_output(["cargo","metadata","--locked","--no-deps","--format-version","1"])); p=next(p for p in m["packages"] if p["name"]=="cncli"); print(p.get("rust_version") or "")' | tr -d '\r')"
+          rust_version="$(unset RUSTUP_TOOLCHAIN && cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "cncli") | .rust_version // ""' | tr -d '\r')"
           if [[ "$rust_version" != "$EXPECTED_CHANNEL" ]]; then
             echo "Expected Cargo.toml rust-version ${EXPECTED_CHANNEL}, got: ${rust_version}" >&2
             exit 1
@@ -164,11 +248,54 @@ jobs:
 
       - name: Smoke built artifact
         shell: bash
+        env:
+          TARGET: ${{ matrix.job.target }}
+          USE_CROSS: ${{ matrix.job.use-cross }}
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          GITHUB_SHA: ${{ github.sha }}
         run: |
-          BINARY="target/${{ matrix.job.target }}/release/cncli"
-          if [[ "${{ matrix.job.target }}" == *-pc-windows-* ]]; then BINARY+=".exe"; fi
-          "$BINARY" --version
+          TARGET=${TARGET%$'\r'}
+          USE_CROSS=${USE_CROSS%$'\r'}
+          GITHUB_REF=${GITHUB_REF%$'\r'}
+          GITHUB_REF_NAME=${GITHUB_REF_NAME%$'\r'}
+          GITHUB_SHA="$(printf '%s' "${GITHUB_SHA%$'\r'}" | tr '[:upper:]' '[:lower:]')"
+          BINARY="target/${TARGET}/release/cncli"
+          if [[ "$TARGET" == *-pc-windows-* ]]; then BINARY+=".exe"; fi
+          VERSION_OUTPUT="$("$BINARY" --version | tr -d '\r')"
+          printf '%s\n' "$VERSION_OUTPUT"
           "$BINARY" --help
+          PROJECT_VERSION="$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "cncli") | .version' | tr -d '\r')"
+          EXPECTED_PREFIX="cncli v${PROJECT_VERSION} <"
+          EXPECTED_SUFFIX="> (${TARGET})"
+          if [[ "$VERSION_OUTPUT" != "${EXPECTED_PREFIX}"*"${EXPECTED_SUFFIX}" ]]; then
+            printf "Unexpected --version output: '%s' (expected 'cncli v%s <SHORT_SHA> (%s)')\n" "$VERSION_OUTPUT" "$PROJECT_VERSION" "$TARGET" >&2
+            exit 1
+          fi
+          SHORT_SHA="${VERSION_OUTPUT#"$EXPECTED_PREFIX"}"
+          SHORT_SHA="${SHORT_SHA%"$EXPECTED_SUFFIX"}"
+          if [[ ! "$SHORT_SHA" =~ ^[0-9a-f]{7,40}$ ]]; then
+            printf "Unexpected commit hash in --version output: '%s'\n" "$VERSION_OUTPUT" >&2
+            exit 1
+          fi
+          if [[ "$GITHUB_SHA" != "${SHORT_SHA}"* ]]; then
+            printf "Binary commit '%s' does not prefix GITHUB_SHA '%s'\n" "$SHORT_SHA" "$GITHUB_SHA" >&2
+            exit 1
+          fi
+          if [[ "$GITHUB_REF" == refs/tags/v* && "$GITHUB_REF_NAME" != "v${PROJECT_VERSION}" ]]; then
+            printf "Release tag '%s' does not match Cargo.toml version 'v%s'\n" "$GITHUB_REF_NAME" "$PROJECT_VERSION" >&2
+            exit 1
+          fi
+          if [[ "$USE_CROSS" == "true" ]]; then
+            VERIFIER_TARGET="x86_64-unknown-linux-gnu"
+          else
+            VERIFIER_TARGET="$TARGET"
+          fi
+          if [[ "$TARGET" == "x86_64-unknown-linux-gnu" ]]; then
+            cargo test --locked --release --target "$VERIFIER_TARGET" --test leaderlog_verifier -- --verify-cli --cncli "$BINARY"
+          else
+            cargo test --locked --release --target "$VERIFIER_TARGET" --test leaderlog_verifier -- --verify-cli --max-slots 3600 --cncli "$BINARY"
+          fi
 
       - name: Package
         id: package
@@ -177,11 +304,22 @@ jobs:
           TARGET: ${{ matrix.job.target }}
           LABEL: ${{ matrix.job.label }}
           EXPECTED_CHANNEL: ${{ steps.toolchain.outputs.channel }}
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
         run: |
-          if [[ "$TARGET" == *-pc-windows-* ]]; then PYTHON=python; else PYTHON=python3; fi
-          IFS=$' \t\r' read -r PROJECT_NAME PROJECT_VERSION PROJECT_RUST_VERSION < <("$PYTHON" -c 'import json,subprocess; m=json.loads(subprocess.check_output(["cargo","metadata","--locked","--no-deps","--format-version","1"])); p=next(p for p in m["packages"] if p["name"]=="cncli"); print(p["name"],p["version"],p.get("rust_version") or "")')
+          TARGET=${TARGET%$'\r'}
+          LABEL=${LABEL%$'\r'}
+          GITHUB_REF=${GITHUB_REF%$'\r'}
+          GITHUB_REF_NAME=${GITHUB_REF_NAME%$'\r'}
+          META_LINE="$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "cncli") | "\(.name) \(.version) \(.rust_version // "")"' | tr -d '\r')"
+          read -r PROJECT_NAME PROJECT_VERSION PROJECT_RUST_VERSION <<< "$META_LINE"
+          test -n "$PROJECT_NAME" && test -n "$PROJECT_VERSION"
           if [[ "$PROJECT_RUST_VERSION" != "$EXPECTED_CHANNEL" ]]; then
             echo "Expected cncli rust_version ${EXPECTED_CHANNEL}, got: ${PROJECT_RUST_VERSION}" >&2
+            exit 1
+          fi
+          if [[ "$GITHUB_REF" == refs/tags/v* && "$GITHUB_REF_NAME" != "v${PROJECT_VERSION}" ]]; then
+            printf 'Release tag %s does not match Cargo.toml version v%s\n' "$GITHUB_REF_NAME" "$PROJECT_VERSION" >&2
             exit 1
           fi
           if [[ "$TARGET" == *-pc-windows-* ]]; then PKG_SUFFIX=".zip"; else PKG_SUFFIX=".tar.gz"; fi
@@ -191,16 +329,13 @@ jobs:
           else
             tar -C "target/$TARGET/release" -czf "$PKG_NAME" cncli
           fi
-          export PKG_NAME
-          "$PYTHON" - <<'PY'
-          import hashlib, os, pathlib
-          archive = pathlib.Path(os.environ["PKG_NAME"])
-          digest = hashlib.sha256()
-          with archive.open("rb") as stream:
-              for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-                  digest.update(chunk)
-          archive.with_name(archive.name + ".sha256").write_text(f"{digest.hexdigest()}  {archive.name}\n")
-          PY
+          if command -v sha256sum >/dev/null 2>&1; then
+            DIGEST="$(sha256sum "$PKG_NAME" | awk '{print tolower($1)}' | tr -d '\r')"
+          else
+            DIGEST="$(shasum -a 256 "$PKG_NAME" | awk '{print tolower($1)}' | tr -d '\r')"
+          fi
+          [[ "$DIGEST" =~ ^[0-9a-f]{64}$ ]] || { echo "Invalid SHA-256 digest for $PKG_NAME: $DIGEST" >&2; exit 1; }
+          printf '%s  %s\n' "$DIGEST" "$PKG_NAME" > "${PKG_NAME}.sha256"
           printf 'PKG_NAME=%s\nPKG_PATH=%s\n' "$PKG_NAME" "$PKG_NAME" >> "$GITHUB_OUTPUT"
 
       - name: Upload Artifacts
@@ -281,7 +416,7 @@ jobs:
             echo "Expected host rustc ${EXPECTED_CHANNEL}, got: ${actual_rustc}" >&2
             exit 1
           fi
-          rust_version="$(unset RUSTUP_TOOLCHAIN && python3 -c 'import json,subprocess; m=json.loads(subprocess.check_output(["cargo","metadata","--locked","--no-deps","--format-version","1"])); p=next(p for p in m["packages"] if p["name"]=="cncli"); print(p.get("rust_version") or "")' | tr -d '\r')"
+          rust_version="$(unset RUSTUP_TOOLCHAIN && cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "cncli") | .rust_version // ""' | tr -d '\r')"
           if [[ "$rust_version" != "$EXPECTED_CHANNEL" ]]; then
             echo "Expected Cargo.toml rust-version ${EXPECTED_CHANNEL}, got: ${rust_version}" >&2
             exit 1
@@ -298,39 +433,81 @@ jobs:
         shell: bash
         env:
           EXPECTED_CHANNEL: ${{ steps.toolchain.outputs.channel }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
         run: |
-          python3 - <<'PY'
-          import hashlib, json, os, pathlib, subprocess
-          metadata = json.loads(subprocess.check_output(["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"]))
-          package = next(p for p in metadata["packages"] if p["name"] == "cncli")
-          expected_channel = os.environ["EXPECTED_CHANNEL"]
-          if package.get("rust_version") != expected_channel:
-              raise SystemExit(f'Unexpected cncli rust_version: expected {expected_channel!r}, got {package.get("rust_version")!r}')
-          targets = [
-              ("ubuntu22", "x86_64-unknown-linux-gnu", ".tar.gz"),
-              ("ubuntu22", "x86_64-unknown-linux-musl", ".tar.gz"),
-              ("macos", "aarch64-apple-darwin", ".tar.gz"),
-              ("windows", "x86_64-pc-windows-msvc", ".zip"),
-          ]
-          names = [f'{package["name"]}-{package["version"]}-{label}-{target}{suffix}' for label, target, suffix in targets]
-          directory = pathlib.Path("dist")
-          expected = set(names + [name + ".sha256" for name in names])
-          actual = {path.name for path in directory.iterdir()}
-          if actual != expected or any(not path.is_file() or path.is_symlink() for path in directory.iterdir()):
-              raise SystemExit(f"Unexpected artifact set: missing={sorted(expected - actual)}, extra={sorted(actual - expected)}")
-          for name in names:
-              digest = hashlib.sha256()
-              with (directory / name).open("rb") as stream:
-                  for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-                      digest.update(chunk)
-              expected_sidecar = f"{digest.hexdigest()}  {name}\n"
-              if (directory / (name + ".sha256")).read_text() != expected_sidecar:
-                  raise SystemExit(f"Checksum mismatch: {name}")
-          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
-              output.write("archives<<CNCLI_VERIFIED_ARCHIVES\n")
-              output.write("\n".join(str(directory / name) for name in names))
-              output.write("\nCNCLI_VERIFIED_ARCHIVES\n")
-          PY
+          META_LINE="$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "cncli") | "\(.name) \(.version) \(.rust_version // "")"' | tr -d '\r')"
+          read -r PROJECT_NAME PROJECT_VERSION PROJECT_RUST_VERSION <<< "$META_LINE"
+          test -n "$PROJECT_NAME" && test -n "$PROJECT_VERSION"
+          if [[ "$PROJECT_RUST_VERSION" != "$EXPECTED_CHANNEL" ]]; then
+            echo "Unexpected cncli rust_version: expected ${EXPECTED_CHANNEL}, got ${PROJECT_RUST_VERSION}" >&2
+            exit 1
+          fi
+          REF_NAME="${GITHUB_REF_NAME%$'\r'}"
+          EXPECTED_TAG="v${PROJECT_VERSION}"
+          if [[ "$REF_NAME" != "$EXPECTED_TAG" ]]; then
+            printf "Release tag mismatch: GITHUB_REF_NAME='%s', expected '%s'\n" "$REF_NAME" "$EXPECTED_TAG" >&2
+            exit 1
+          fi
+          NAMES=(
+            "${PROJECT_NAME}-${PROJECT_VERSION}-ubuntu22-x86_64-unknown-linux-gnu.tar.gz"
+            "${PROJECT_NAME}-${PROJECT_VERSION}-ubuntu22-x86_64-unknown-linux-musl.tar.gz"
+            "${PROJECT_NAME}-${PROJECT_VERSION}-ubuntu24-aarch64-unknown-linux-musl.tar.gz"
+            "${PROJECT_NAME}-${PROJECT_VERSION}-macos-aarch64-apple-darwin.tar.gz"
+            "${PROJECT_NAME}-${PROJECT_VERSION}-windows-x86_64-pc-windows-msvc.zip"
+          )
+          declare -A EXPECTED=()
+          for name in "${NAMES[@]}"; do
+            EXPECTED["$name"]=1
+            EXPECTED["${name}.sha256"]=1
+          done
+          test -d dist || { echo "Missing dist directory" >&2; exit 1; }
+          shopt -s nullglob dotglob
+          ENTRIES=(dist/*)
+          shopt -u nullglob dotglob
+          declare -A ACTUAL=()
+          INVALID_TYPE=0
+          for entry in "${ENTRIES[@]}"; do
+            base="${entry#dist/}"
+            ACTUAL["$base"]=1
+            if [[ ! -f "$entry" || -L "$entry" ]]; then
+              INVALID_TYPE=1
+            fi
+          done
+          MISSING=()
+          for exp in "${!EXPECTED[@]}"; do
+            if [[ -z "${ACTUAL[$exp]:-}" ]]; then
+              MISSING+=("$exp")
+            fi
+          done
+          EXTRA=()
+          for act in "${!ACTUAL[@]}"; do
+            if [[ -z "${EXPECTED[$act]:-}" ]]; then
+              EXTRA+=("$act")
+            fi
+          done
+          if (( ${#MISSING[@]} > 0 || ${#EXTRA[@]} > 0 || INVALID_TYPE != 0 )); then
+            echo "Unexpected artifact set: missing=(${MISSING[*]}), extra=(${EXTRA[*]}), invalid_type=${INVALID_TYPE}" >&2
+            exit 1
+          fi
+          for name in "${NAMES[@]}"; do
+            if command -v sha256sum >/dev/null 2>&1; then
+              DIGEST="$(sha256sum "dist/$name" | awk '{print tolower($1)}')"
+            else
+              DIGEST="$(shasum -a 256 "dist/$name" | awk '{print tolower($1)}')"
+            fi
+            [[ "$DIGEST" =~ ^[0-9a-f]{64}$ ]] || { echo "Invalid SHA-256 digest for $name: $DIGEST" >&2; exit 1; }
+            if ! cmp -s <(printf '%s  %s\n' "$DIGEST" "$name") "dist/${name}.sha256"; then
+              echo "Checksum mismatch: $name" >&2
+              exit 1
+            fi
+          done
+          {
+            printf 'archives<<CNCLI_VERIFIED_ARCHIVES\n'
+            for name in "${NAMES[@]}"; do
+              printf 'dist/%s\n' "$name"
+            done
+            printf 'CNCLI_VERIFIED_ARCHIVES\n'
+          } >> "$GITHUB_OUTPUT"
 
       - name: Attest verified archives
         id: provenance
@@ -359,7 +536,7 @@ jobs:
         uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3
         with:
           fail_on_unmatched_files: true
-          prerelease: ${{ contains(github.ref, 'alpha') || contains(github.ref, 'beta') || contains(github.ref, 'rc') }}
+          prerelease: ${{ contains(github.ref_name, '-') }}
           files: |
             ${{ steps.verified.outputs.archives }}
             dist/*.sha256

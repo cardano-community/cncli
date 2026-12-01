@@ -6,13 +6,14 @@ You can install CNCLI using either the release binaries or compiling the Rust co
 
 ### Install the binary release
 
-Choose an explicit reviewed release version and matching target from [releases](https://github.com/cardano-community/cncli/releases). Do not extract a download directly into `/usr/local/bin`. Install `gh` and authenticate as needed for attestation verification.
+Choose an explicit reviewed release version and matching Linux archive (`cncli-${version}-${label}-${target}.tar.gz`) from [releases](https://github.com/cardano-community/cncli/releases): `label=ubuntu22` with `target=x86_64-unknown-linux-gnu` or static `target=x86_64-unknown-linux-musl`, or `label=ubuntu24` with static `target=aarch64-unknown-linux-musl` (macOS `macos` / `aarch64-apple-darwin` `.tar.gz` and Windows `windows` / `x86_64-pc-windows-msvc` `.zip` archives are also published). Static `musl` archives run across Linux distributions—including NixOS and Alpine—without glibc version dependencies or dynamic loader patching. Do not extract a download directly into `/usr/local/bin`. Install `gh` and authenticate as needed for attestation verification.
 
 ```bash
 set -euo pipefail
 version='REPLACE_WITH_RELEASE_VERSION' # without the leading v
+label=ubuntu22 # ubuntu22 for x86_64-unknown-linux-{gnu,musl}; ubuntu24 for aarch64-unknown-linux-musl
 target=x86_64-unknown-linux-gnu
-archive="cncli-${version}-ubuntu22-${target}.tar.gz"
+archive="cncli-${version}-${label}-${target}.tar.gz"
 stage=$(mktemp -d)
 cd "$stage"
 curl --fail --location --remote-name "https://github.com/cardano-community/cncli/releases/download/v${version}/${archive}"
@@ -82,7 +83,7 @@ $ source $HOME/.cargo/env
 
 The checked-out release's `rust-toolchain.toml` selects its pinned toolchain and components; let rustup install that toolchain when building. Do not substitute a floating stable/nightly or run an unreviewed toolchain update during deployment.
 
-(Only if you want to build for the musl target)
+(Only if you want to build for a static `musl` target; use `aarch64-unknown-linux-musl` on ARM64 Linux hosts)
 ```bash
 $ rustup target add x86_64-unknown-linux-musl
 ```
@@ -96,11 +97,11 @@ $ source $HOME/.cargo/env
 ```
 
 ```bash
-$ sudo apt-get update -y && sudo apt-get install -y automake build-essential pkg-config libffi-dev libgmp-dev libssl-dev libtinfo-dev libsystemd-dev zlib1g-dev make g++ tmux git jq wget libncursesw5 libtool autoconf musl-tools
+$ sudo apt-get update -y && sudo apt-get install -y automake build-essential pkg-config libffi-dev libgmp-dev libssl-dev libtinfo-dev libsystemd-dev zlib1g-dev make g++ tmux git jq wget libncursesw5 libtool autoconf musl-tools musl-dev
 ```
 
 ```bash
-$ git clone --recurse-submodules https://github.com/cardano-community/cncli
+$ git clone https://github.com/cardano-community/cncli
 ```
 
 ```bash
@@ -117,6 +118,10 @@ $ cargo build --locked --release --target x86_64-unknown-linux-gnu
 or
 ```bash
 $ cargo build --locked --release --target x86_64-unknown-linux-musl
+```
+or on ARM64 Linux with `musl-tools`:
+```bash
+$ CC_aarch64_unknown_linux_musl=musl-gcc cargo build --locked --release --target aarch64-unknown-linux-musl
 ```
 
 ```bash
@@ -160,69 +165,16 @@ or
 ```bash
 $ cargo build --locked --release --target x86_64-unknown-linux-musl
 ```
+or on ARM64 Linux with `musl-tools`:
+```bash
+$ CC_aarch64_unknown_linux_musl=musl-gcc cargo build --locked --release --target aarch64-unknown-linux-musl
+```
 
 ```bash
 $ target/x86_64-unknown-linux-gnu/release/cncli --version
 ```
 
 Run staged `--help`, preserve the previous binary and a backend-consistent backup, then use the operator-controlled stop/atomic replacement/restart sequence above. Never overwrite the running executable with `cargo install --force`.
-
-## Cross Platform build with Nix + Flakes
-
-We are going to build cncli with [Nix](https://nixos.org/guides/install-nix.html) and [Nix Flakes](https://www.tweag.io/blog/2020-05-25-flakes/)
-
-### Install Nix + Flakes
-
-```bash
-# Nix single user install
-sh <(curl -L https://nixos.org/nix/install)
-source ~/.nix-profile/etc/profile.d/nix.sh
-
-# Configure Nix to also use the binary cache from IOHK
-# Enable the experimental flakes feature
-mkdir -p ~/.config/nix
-cat << EOF > ~/.config/nix/nix.conf
-trusted-public-keys = hydra.iohk.io:f/Ea+s+dFdN+3Y/G+FDgSq+a5NEWhJGzdjvKNGv0/EQ= cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=
-substituters = https://hydra.iohk.io https://cache.nixos.org
-experimental-features = nix-command flakes
-EOF
-
-# Install Flakes
-nix-shell -I nixpkgs=channel:nixos-20.03 --packages nixFlakes
-
-# Test Nix+Flakes
-nix flake show github:AndrewWestberg/cncli
-github:AndrewWestberg/cncli/f8ea45b5e01bed81fbb3b848916219838786cd10
-├───devShell
-│   ├───aarch64-linux: development environment 'nix-shell'
-│   └───x86_64-linux: development environment 'nix-shell'
-├───overlay: Nixpkgs overlay
-└───packages
-    ├───aarch64-linux
-    │   └───cncli: package 'cncli-3.1.0'
-    └───x86_64-linux
-        └───cncli: package 'cncli-3.1.0'
-```
-
-### Build the binary
-
-We can now build cncli in a nix-shell that has flakes enabled
-
-```bash
-$ nix-shell -I nixpkgs=channel:nixos-20.03 --packages nixFlakes
-
-[nix-shell:~/git/cncli]$ nix build .#cncli
-```
-
-### Build Troubleshooting
-
-The Nix Flake build process requires plenty of file resources in $TEMPDIR.
-In case you run into ...
-
-* No space left on device
-* Too many open files
-
-Have a look [over here](https://github.com/AndrewWestberg/cncli/issues/83#issuecomment-868287041) on how to possibly fix this.
 
 ## Automation
 
