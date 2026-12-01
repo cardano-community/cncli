@@ -74,7 +74,7 @@ compilers or Haskell toolchains (or pass `--max-slots 3600` for the 107 sub-epoc
 ```bash
 cargo build --release --locked
 cargo test --release --locked --test leaderlog_verifier -- \
-  --verify-cli --cncli target/x86_64-unknown-linux-gnu/release/cncli
+  --verify-cli --cncli target/release/cncli
 ```
 
 To independently validate the untouched C corpus, check (or `--refresh`) every committed fixture
@@ -86,7 +86,7 @@ ORACLE=$(cabal list-bin --project-file=tests/reference/leaderlog/cabal.project e
 cargo build --release --locked
 cargo test --release --locked --test leaderlog_verifier -- \
   --check --ledger-source /path/to/pinned/cardano-ledger --oracle "$ORACLE" \
-  --cncli target/x86_64-unknown-linux-gnu/release/cncli
+  --cncli target/release/cncli
 NODE_ORACLE="$ORACLE" cargo test --release --locked --lib live_node_differential -- --ignored
 ```
 

@@ -68,6 +68,163 @@ fn cli() -> Command {
 async fn run(args: &[&str]) -> Output {
     Process::spawn(cli().args(args)).output().await
 }
+
+fn resolve_git_dirs(root: &Path) -> Option<(PathBuf, PathBuf)> {
+    let dot_git = root
+        .ancestors()
+        .map(|dir| dir.join(".git"))
+        .find(|path| path.exists())?;
+    let git_dir = if dot_git.is_dir() {
+        dot_git
+    } else {
+        let contents = fs::read_to_string(&dot_git).ok()?;
+        let raw = contents.lines().next()?.strip_prefix("gitdir:")?.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        let path = PathBuf::from(raw);
+        if path.is_absolute() {
+            path
+        } else {
+            dot_git.parent()?.join(path)
+        }
+    };
+    if !git_dir.is_dir() {
+        return None;
+    }
+    let common_dir = fs::read_to_string(git_dir.join("commondir"))
+        .ok()
+        .and_then(|contents| {
+            let raw = contents.lines().next()?.trim();
+            (!raw.is_empty()).then(|| {
+                let path = PathBuf::from(raw);
+                if path.is_absolute() {
+                    path
+                } else {
+                    git_dir.join(path)
+                }
+            })
+        })
+        .filter(|path| path.is_dir())
+        .unwrap_or_else(|| git_dir.clone());
+    Some((git_dir, common_dir))
+}
+
+fn lookup_packed_ref(packed_refs_path: &Path, ref_name: &str) -> Option<String> {
+    let contents = fs::read_to_string(packed_refs_path).ok()?;
+    let mut matched_oid: Option<String> = None;
+    for line in contents.lines() {
+        let line = line.trim();
+        if let Some(peeled) = line.strip_prefix('^') {
+            if matched_oid.is_some() {
+                let peeled = peeled.trim();
+                if peeled.len() >= 7 && peeled.chars().all(|ch| ch.is_ascii_hexdigit()) {
+                    return Some(peeled.to_ascii_lowercase());
+                }
+            }
+            continue;
+        }
+        if matched_oid.is_some() {
+            return matched_oid;
+        }
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        if let (Some(oid), Some(name), None) = (parts.next(), parts.next(), parts.next()) {
+            if name == ref_name && oid.len() >= 7 && oid.chars().all(|ch| ch.is_ascii_hexdigit()) {
+                matched_oid = Some(oid.to_ascii_lowercase());
+            }
+        }
+    }
+    matched_oid
+}
+
+fn resolve_git_head_oid(git_dir: &Path, common_dir: &Path) -> Option<String> {
+    let mut current = fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    for _ in 0..5 {
+        let line = current.lines().next()?.trim();
+        if let Some(ref_name) = line.strip_prefix("ref:").map(str::trim) {
+            if ref_name.is_empty()
+                || !Path::new(ref_name)
+                    .components()
+                    .all(|component| matches!(component, std::path::Component::Normal(_)))
+            {
+                return None;
+            }
+            if let Ok(loose) =
+                fs::read_to_string(git_dir.join(ref_name)).or_else(|_| fs::read_to_string(common_dir.join(ref_name)))
+            {
+                current = loose;
+                continue;
+            }
+            return lookup_packed_ref(&common_dir.join("packed-refs"), ref_name)
+                .or_else(|| lookup_packed_ref(&git_dir.join("packed-refs"), ref_name));
+        }
+        if line.len() >= 7 && line.chars().all(|ch| ch.is_ascii_hexdigit()) {
+            return Some(line.to_ascii_lowercase());
+        }
+        return None;
+    }
+    None
+}
+
+#[tokio::test]
+async fn version_reports_package_version_and_git_commit() {
+    let output = run(&["--version"]).await;
+    assert!(
+        output.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).expect("--version output must be valid UTF-8");
+    let line = stdout.trim_end_matches(['\r', '\n']);
+    assert!(!line.contains('\n'), "unexpected multiline --version output: {line:?}");
+
+    let expected_prefix = format!("cncli v{} <", env!("CARGO_PKG_VERSION"));
+    let rest = line
+        .strip_prefix(&expected_prefix)
+        .unwrap_or_else(|| panic!("unexpected --version prefix: {line:?} (expected {expected_prefix:?})"));
+    let (short_sha, target_part) = rest
+        .split_once("> (")
+        .unwrap_or_else(|| panic!("missing '<sha> (<target>)' in --version output: {line:?}"));
+    let target = target_part
+        .strip_suffix(')')
+        .unwrap_or_else(|| panic!("missing closing ')' in --version output: {line:?}"));
+    assert!(
+        !target.is_empty() && !target.chars().any(char::is_whitespace),
+        "invalid target in --version output: {line:?}"
+    );
+
+    if let Some((git_dir, common_dir)) = resolve_git_dirs(Path::new(env!("CARGO_MANIFEST_DIR"))) {
+        assert_ne!(
+            short_sha, "unknown",
+            "--version reported unknown commit in git checkout"
+        );
+        assert!(
+            (7..=40).contains(&short_sha.len()) && short_sha.chars().all(|ch| matches!(ch, '0'..='9' | 'a'..='f')),
+            "expected lowercase hex commit prefix in --version output, got {short_sha:?}"
+        );
+        let head_oid =
+            resolve_git_head_oid(&git_dir, &common_dir).expect("unable to resolve HEAD commit from .git metadata");
+        assert!(
+            head_oid.starts_with(short_sha),
+            "version commit prefix {short_sha:?} does not match HEAD {head_oid:?}"
+        );
+    } else {
+        assert!(
+            short_sha == "unknown"
+                || ((7..=40).contains(&short_sha.len())
+                    && short_sha.chars().all(|ch| matches!(ch, '0'..='9' | 'a'..='f'))),
+            "unexpected commit token without .git metadata: {short_sha:?}"
+        );
+    }
+}
 fn json(output: &Output) -> Value {
     serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
         panic!(
