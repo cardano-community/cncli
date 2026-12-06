@@ -4,6 +4,7 @@ version = "6.8.3"
 authors = ["Andrew Westberg <andrewwestberg@gmail.com>"]
 edition = "2021"
 rust-version = "1.100.1"
+license = "Apache-2.0"
 build = "build.rs"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
@@ -11,11 +12,11 @@ build = "build.rs"
 [dependencies]
 bech32 = "0.12.0"
 bincode = "2"
-pallas-crypto = { git = "https://github.com/txpipe/pallas", rev = "9503f534ac6035d9c6377e8b239797e06751dc23" }
-pallas-math = { git = "https://github.com/txpipe/pallas", rev = "9503f534ac6035d9c6377e8b239797e06751dc23" }
-pallas-network = { git = "https://github.com/txpipe/pallas", rev = "9503f534ac6035d9c6377e8b239797e06751dc23" }
-pallas-traverse = { git = "https://github.com/txpipe/pallas", rev = "9503f534ac6035d9c6377e8b239797e06751dc23" }
-vrf_dalek = { git = "https://github.com/txpipe/vrf", rev = "044b45a1a919ba9d9c2471fc5c4d441f13086676" }
+pallas-crypto = { version = "1.5.0-rc.3", git = "https://github.com/txpipe/pallas", rev = "9503f534ac6035d9c6377e8b239797e06751dc23" }
+pallas-math = { version = "1.5.0-rc.3", git = "https://github.com/txpipe/pallas", rev = "9503f534ac6035d9c6377e8b239797e06751dc23" }
+pallas-network = { version = "1.5.0-rc.3", git = "https://github.com/txpipe/pallas", rev = "9503f534ac6035d9c6377e8b239797e06751dc23" }
+pallas-traverse = { version = "1.5.0-rc.3", git = "https://github.com/txpipe/pallas", rev = "9503f534ac6035d9c6377e8b239797e06751dc23" }
+vrf_dalek = { version = "0.1.0", git = "https://github.com/txpipe/vrf", rev = "044b45a1a919ba9d9c2471fc5c4d441f13086676" }
 chrono = "0.4.45"
 chrono-tz = "0.10"
 hex = "0.4"
@@ -23,7 +24,7 @@ minicbor = { version = "0.26.5", features = ["std", "half", "derive"] }
 redb = "2.6.3"
 regex = "1.13.1"
 reqwest = { version = "0.12.28", default-features = false, features = ["blocking", "rustls-tls-webpki-roots", "rustls-tls", "json", "gzip", "deflate"] }
-rusqlite = { version = "0.40.2", features = ["bundled", "fallible_uint"] }
+rusqlite = { version = "0.43.0", features = ["bundled", "fallible_uint"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde-aux = "4.5"
 serde_json = { version = "1.0.151", features = ["arbitrary_precision"] }
@@ -36,12 +37,12 @@ thiserror = "2.0.21"
 tracing = "0.1.44"
 tracing-subscriber = "0.3.23"
 uuid = { version = "1.26.1", features = ["v7"] }
-curve25519-dalek = { git = "https://github.com/txpipe/curve25519-dalek", branch = "ietf03_vrf_compat_ell2" }
+curve25519-dalek = { version = "3.2.0", git = "https://github.com/txpipe/curve25519-dalek", rev = "70a36f41cfc3fbb7357ec3062201b911787decba" }
 sha2 = "0.9.9"
 zeroize = "1.9.1"
 
 [dev-dependencies]
-rusqlite = { version = "0.40.2", features = ["hooks"] }
+rusqlite = { version = "0.43.0", features = ["hooks"] }
 tokio = { version = "1.53.1", features = ["test-util"] }
 
 [[test]]
