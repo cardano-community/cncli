@@ -1,5 +1,12 @@
-use super::{rational::ExactRatio, Error};
-use curve25519_dalek::{constants::ED25519_BASEPOINT_POINT, edwards::EdwardsPoint, scalar::Scalar};
+use super::{
+    curve25519::{
+        batch_invert, build_table_proj, compress_from_inv_z, hash_to_curve_vrf03, scalar_mul_cofactor_proj,
+        scalar_to_radix_16, AffineNielsTable, Fe51,
+    },
+    rational::ExactRatio,
+    Error,
+};
+use curve25519_dalek::{constants::ED25519_BASEPOINT_POINT, scalar::Scalar};
 use dashu_int::{IBig, UBig};
 use pallas_crypto::hash::{Hash, Hasher};
 use pallas_math::math::{ExpOrdering, FixedDecimal, FixedPrecision};
@@ -138,9 +145,11 @@ impl LeaderThreshold {
 const VRF03_SUITE: u8 = 0x04;
 const VRF03_ONE: u8 = 0x01;
 const VRF03_THREE: u8 = 0x03;
+const VRF_BATCH_SIZE: usize = 64;
 
 struct PreparedVrf {
     scalar: Scalar,
+    scalar_digits: [i8; 64],
     public: [u8; 32],
 }
 
@@ -160,31 +169,86 @@ impl PreparedVrf {
         let scalar = Scalar::from_bits(secret_bytes);
         secret_bytes.zeroize();
         let public = (scalar * ED25519_BASEPOINT_POINT).compress().to_bytes();
-        Ok(Self { scalar, public })
+        let mut prepared = Self {
+            scalar,
+            scalar_digits: [0_i8; 64],
+            public,
+        };
+        prepared.scalar_digits = scalar_to_radix_16(prepared.scalar.as_bytes());
+        Ok(prepared)
     }
 
+    #[cfg(test)]
     fn evaluate(&self, seed: &[u8; 32]) -> Hash<64> {
-        let mut hash_input = [0u8; 66];
+        let mut out = [Hash::from([0_u8; 64]); 1];
+        self.evaluate_batch(std::slice::from_ref(seed), &mut out);
+        out[0]
+    }
+
+    fn evaluate_batch(&self, seeds: &[[u8; 32]], outputs: &mut [Hash<64>]) {
+        assert_eq!(seeds.len(), outputs.len());
+        for (seed_chunk, out_chunk) in seeds.chunks(VRF_BATCH_SIZE).zip(outputs.chunks_mut(VRF_BATCH_SIZE)) {
+            self.evaluate_batch_chunk(seed_chunk, out_chunk);
+        }
+    }
+
+    fn evaluate_batch_chunk(&self, seeds: &[[u8; 32]], outputs: &mut [Hash<64>]) {
+        debug_assert_eq!(seeds.len(), outputs.len());
+        debug_assert!(seeds.len() <= VRF_BATCH_SIZE);
+        if seeds.is_empty() {
+            return;
+        }
+
+        let mut hash_input = [0_u8; 66];
         hash_input[0] = VRF03_SUITE;
         hash_input[1] = VRF03_ONE;
         hash_input[2..34].copy_from_slice(&self.public);
-        hash_input[34..66].copy_from_slice(seed);
-        let h = EdwardsPoint::hash_from_bytes::<Sha512>(&hash_input);
-        let gamma_cofac = (self.scalar * h).mul_by_cofactor().compress();
 
-        let mut output_input = [0u8; 34];
+        let mut table_xy = [[(Fe51::ZERO, Fe51::ZERO); 8]; VRF_BATCH_SIZE];
+        let mut table_z = [Fe51::ONE; VRF_BATCH_SIZE * 8];
+
+        for (idx, seed) in seeds.iter().enumerate() {
+            hash_input[34..66].copy_from_slice(seed);
+            let digest = Sha512::digest(&hash_input);
+            let prefix: &[u8; 32] = digest[..32].try_into().expect("SHA-512 prefix");
+            let h = hash_to_curve_vrf03(prefix);
+            let (xy, z) = build_table_proj(&h);
+            table_xy[idx] = xy;
+            table_z[idx * 8..(idx + 1) * 8].copy_from_slice(&z);
+        }
+
+        batch_invert(&mut table_z);
+
+        let mut gamma_xy = [(Fe51::ZERO, Fe51::ZERO); VRF_BATCH_SIZE];
+        let mut gamma_z = [Fe51::ONE; VRF_BATCH_SIZE];
+
+        for idx in 0..seeds.len() {
+            let table = AffineNielsTable::from_xy_and_inv_z(&table_xy[idx], &table_z[idx * 8..(idx + 1) * 8]);
+            let gamma_cofac = scalar_mul_cofactor_proj(&table, &self.scalar_digits);
+            gamma_xy[idx] = (gamma_cofac.x, gamma_cofac.y);
+            gamma_z[idx] = gamma_cofac.z;
+        }
+
+        batch_invert(&mut gamma_z);
+
+        let mut output_input = [0_u8; 34];
         output_input[0] = VRF03_SUITE;
         output_input[1] = VRF03_THREE;
-        output_input[2..34].copy_from_slice(gamma_cofac.as_bytes());
-        let mut output = [0u8; 64];
-        output.copy_from_slice(&Sha512::digest(&output_input));
-        Hash::from(output)
+
+        for ((out, (gx, gy)), gz_inv) in outputs.iter_mut().zip(gamma_xy.iter()).zip(gamma_z.iter()) {
+            let compressed = compress_from_inv_z(gx, gy, gz_inv);
+            output_input[2..34].copy_from_slice(&compressed);
+            let mut output = [0_u8; 64];
+            output.copy_from_slice(&Sha512::digest(&output_input));
+            *out = Hash::from(output);
+        }
     }
 }
 
 impl Drop for PreparedVrf {
     fn drop(&mut self) {
         self.scalar.zeroize();
+        self.scalar_digits.zeroize();
     }
 }
 
@@ -238,6 +302,28 @@ pub(super) fn calculate_schedule(
         return Ok(Vec::new());
     }
     let full_coefficient = threshold.c.is_none();
+    let is_tpraos = mode == "tpraos";
+    let flush_batch = |slot_batch: &[u64],
+                       seed_batch: &[[u8; 32]],
+                       raw_batch: &mut [Hash<64>],
+                       elected: &mut Vec<u64>|
+     -> Result<(), Error> {
+        prepared.evaluate_batch(seed_batch, raw_batch);
+        for (&slot, raw) in slot_batch.iter().zip(raw_batch.iter()) {
+            let is_elected = if is_tpraos {
+                threshold.is_leader_bytes(raw.as_slice())?
+            } else {
+                let mut hasher = Hasher::<256>::new();
+                hasher.input(b"L");
+                hasher.input(raw.as_slice());
+                threshold.is_leader_bytes(hasher.finalize().as_slice())?
+            };
+            if is_elected {
+                elected.push(slot);
+            }
+        }
+        Ok(())
+    };
 
     const CHUNK_SLOTS: u64 = 1024;
     let chunks = slot_count.div_ceil(CHUNK_SLOTS);
@@ -253,8 +339,12 @@ pub(super) fn calculate_schedule(
                 let offset_start = (window_start + index as u64) * CHUNK_SLOTS;
                 let offset_end = offset_start + (slot_count - offset_start).min(CHUNK_SLOTS);
                 let mut elected = Vec::new();
+                let mut slot_batch = [0_u64; VRF_BATCH_SIZE];
+                let mut seed_batch = [[0_u8; 32]; VRF_BATCH_SIZE];
+                let mut raw_batch = [Hash::from([0_u8; 64]); VRF_BATCH_SIZE];
+                let mut batch_len = 0_usize;
                 for offset in offset_start..offset_end {
-                    if mode == "tpraos" && super::is_overlay_slot(offset, d) {
+                    if is_tpraos && super::is_overlay_slot(offset, d) {
                         continue;
                     }
                     let slot = first_slot + offset;
@@ -262,23 +352,25 @@ pub(super) fn calculate_schedule(
                         elected.push(slot);
                         continue;
                     }
-                    let seed = if mode == "tpraos" {
+                    slot_batch[batch_len] = slot;
+                    seed_batch[batch_len] = if is_tpraos {
                         mk_seed(slot, epoch_nonce)
                     } else {
                         mk_input_vrf(slot, epoch_nonce)
                     };
-                    let raw = prepared.evaluate(&seed);
-                    let is_elected = if mode == "tpraos" {
-                        threshold.is_leader_bytes(raw.as_slice())?
-                    } else {
-                        let mut hasher = Hasher::<256>::new();
-                        hasher.input(b"L");
-                        hasher.input(raw.as_slice());
-                        threshold.is_leader_bytes(hasher.finalize().as_slice())?
-                    };
-                    if is_elected {
-                        elected.push(slot);
+                    batch_len += 1;
+                    if batch_len == VRF_BATCH_SIZE {
+                        flush_batch(&slot_batch, &seed_batch, &mut raw_batch, &mut elected)?;
+                        batch_len = 0;
                     }
+                }
+                if batch_len > 0 {
+                    flush_batch(
+                        &slot_batch[..batch_len],
+                        &seed_batch[..batch_len],
+                        &mut raw_batch[..batch_len],
+                        &mut elected,
+                    )?;
                 }
                 Ok(elected)
             })
@@ -369,30 +461,143 @@ mod tests {
             let alpha_bytes = hex::decode(alpha_prefix_hex).unwrap();
             padded_alpha[..alpha_bytes.len()].copy_from_slice(&alpha_bytes);
 
-            let mut seeds = vec![[0u8; 32], [0xffu8; 32], padded_alpha];
+            let p_minus_one = [
+                0xec, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f,
+            ];
+            let mut high_bit_only = [0u8; 32];
+            high_bit_only[31] = 0x80;
+
+            let mut seeds = vec![
+                [0u8; 32],
+                [0xffu8; 32],
+                [0x7fu8; 32],
+                high_bit_only,
+                p_minus_one,
+                padded_alpha,
+            ];
             for nonce in &nonces {
                 for slot in [0_u64, 1, 42, 431_999, 10_000_000, 138_240_000, u64::MAX] {
                     seeds.push(mk_seed(slot, nonce));
                     seeds.push(mk_input_vrf(slot, nonce));
                 }
             }
+            for extra_slot in 100_u64..140 {
+                seeds.push(mk_input_vrf(extra_slot, &UC_NONCE));
+            }
+            assert!(seeds.len() >= 80);
 
+            let mut expected_outputs = Vec::with_capacity(seeds.len());
             for seed in &seeds {
                 let proof = VrfProof03::generate(&pk03, &sk03, seed);
                 let expected = Hash::<64>::from(proof.proof_to_hash());
                 let verified = Hash::<64>::from(proof.verify(&pk03, seed).unwrap());
                 assert_eq!(expected, verified);
                 assert_eq!(prepared.evaluate(seed), expected);
+                expected_outputs.push(expected);
             }
+
+            let sentinel = Hash::from([0xa5_u8; 64]);
+            for batch_len in [0_usize, 1, 63, 64, 65, seeds.len()] {
+                let mut outputs = vec![sentinel; batch_len + 1];
+                prepared.evaluate_batch(&seeds[..batch_len], &mut outputs[..batch_len]);
+                assert_eq!(
+                    &outputs[..batch_len],
+                    &expected_outputs[..batch_len],
+                    "batch_len={batch_len}"
+                );
+                assert_eq!(outputs[batch_len], sentinel);
+            }
+        }
+
+        // Verify direct Elligator2 boundary prefixes (0, 1, 2, p - 1, p, p + 1, 2^255 - 1, 2^255, 2^256 - 1,
+        // and high-bit-set variants) bit-for-bit against curve25519_dalek::edwards::EdwardsPoint::hash_from_bytes.
+        #[derive(Clone)]
+        struct IdentityDigest64([u8; 64]);
+        impl Default for IdentityDigest64 {
+            fn default() -> Self {
+                Self([0_u8; 64])
+            }
+        }
+        impl sha2::digest::Update for IdentityDigest64 {
+            fn update(&mut self, data: impl AsRef<[u8]>) {
+                let bytes = data.as_ref();
+                let len = bytes.len().min(64);
+                self.0[..len].copy_from_slice(&bytes[..len]);
+            }
+        }
+        impl sha2::digest::Reset for IdentityDigest64 {
+            fn reset(&mut self) {
+                self.0 = [0_u8; 64];
+            }
+        }
+        impl sha2::digest::FixedOutputDirty for IdentityDigest64 {
+            type OutputSize = <Sha512 as Digest>::OutputSize;
+            fn finalize_into_dirty(&mut self, out: &mut sha2::digest::Output<Sha512>) {
+                out[..].copy_from_slice(&self.0);
+            }
+        }
+
+        let mut one = [0_u8; 32];
+        one[0] = 1;
+        let mut two = [0_u8; 32];
+        two[0] = 2;
+        let mut high_bit_zero = [0_u8; 32];
+        high_bit_zero[31] = 0x80;
+        let p_minus_19 = [
+            0xda, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f,
+        ];
+        let p_minus_1 = [
+            0xec, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f,
+        ];
+        let p_exact = [
+            0xed, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f,
+        ];
+        let p_plus_1 = [
+            0xee, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f,
+        ];
+        let mut max_255 = [0xff_u8; 32];
+        max_255[31] = 0x7f;
+        for prefix in [
+            [0_u8; 32],
+            one,
+            two,
+            high_bit_zero,
+            p_minus_19,
+            p_minus_1,
+            p_exact,
+            p_plus_1,
+            max_255,
+            [0xff_u8; 32],
+        ] {
+            let mut raw64 = [0_u8; 64];
+            raw64[..32].copy_from_slice(&prefix);
+            let dalek_point = curve25519_dalek::edwards::EdwardsPoint::hash_from_bytes::<IdentityDigest64>(&raw64)
+                .compress()
+                .to_bytes();
+            let fused_point = hash_to_curve_vrf03(&prefix);
+            let (xy, z) = build_table_proj(&fused_point);
+            let mut z_batch = [Fe51::ONE; 8];
+            z_batch.copy_from_slice(&z);
+            batch_invert(&mut z_batch);
+            assert_eq!(compress_from_inv_z(&xy[0].0, &xy[0].1, &z_batch[0]), dalek_point);
         }
 
         let mut uninit = std::mem::MaybeUninit::new(PreparedVrf::new(&[0x42; 32]).unwrap());
         unsafe {
             assert_ne!(uninit.assume_init_ref().scalar.as_bytes(), &[0u8; 32]);
+            assert_ne!(uninit.assume_init_ref().scalar_digits, [0_i8; 64]);
             std::ptr::drop_in_place(uninit.as_mut_ptr());
             let scalar_ptr = std::ptr::addr_of!((*uninit.as_ptr()).scalar).cast::<u8>();
             let wiped: [u8; 32] = std::array::from_fn(|i| std::ptr::read_volatile(scalar_ptr.add(i)));
             assert_eq!(wiped, [0u8; 32]);
+            let digits_ptr = std::ptr::addr_of!((*uninit.as_ptr()).scalar_digits).cast::<i8>();
+            let wiped_digits: [i8; 64] = std::array::from_fn(|i| std::ptr::read_volatile(digits_ptr.add(i)));
+            assert_eq!(wiped_digits, [0_i8; 64]);
         }
     }
 
@@ -562,7 +767,7 @@ mod tests {
             let d = ratio(case.d_numerator.parse().unwrap(), case.d_denominator.parse().unwrap());
             let nonce = hex::decode(&case.nonce_hex).unwrap().try_into().unwrap();
             let key = hex::decode(&case.vrf_skey_hex).unwrap();
-            for count in [0, 1, 1023, 1024, 1025, 2049, 3073] {
+            for count in [0, 1, 63, 64, 65, 1023, 1024, 1025, 2049, 3073] {
                 let expected: Vec<_> = case
                     .assigned_slots
                     .iter()
