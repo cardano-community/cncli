@@ -287,6 +287,52 @@ jobs:
         run: |
           sudo unshare --net bash -c 'ip link set lo up; exec sudo -u "$1" env PATH="$2" RUSTUP_HOME="$3" CARGO_HOME="$4" CARGO_INCREMENTAL=0 cargo test --locked --release --offline --target x86_64-unknown-linux-gnu' bash "$(id -un)" "$PATH" "${RUSTUP_HOME:-$HOME/.rustup}" "${CARGO_HOME:-$HOME/.cargo}"
 
+      - name: Stage prebuilt verifier
+        shell: bash
+        env:
+          TARGET: ${{ matrix.job.target }}
+          USE_CROSS: ${{ matrix.job.use-cross }}
+        run: |
+          TARGET=${TARGET%$'\r'}
+          USE_CROSS=${USE_CROSS%$'\r'}
+          STAGE_TMP="${RUNNER_TEMP%$'\r'}"
+          STAGE_TMP="${STAGE_TMP//\\//}"
+          if [[ -z "$STAGE_TMP" || ! -d "$STAGE_TMP" ]]; then
+            printf "Missing or invalid RUNNER_TEMP directory: '%s'\n" "$STAGE_TMP" >&2
+            exit 1
+          fi
+          if [[ "$USE_CROSS" == "true" ]]; then
+            VERIFIER_JSON="$(cross test --locked --release --target "$TARGET" --test leaderlog_verifier --no-run --message-format=json)"
+          else
+            VERIFIER_JSON="$(cargo test --locked --release --target "$TARGET" --test leaderlog_verifier --no-run --message-format=json)"
+          fi
+          VERIFIER_JSON="${VERIFIER_JSON//$'\r'/}"
+          VERIFIER_SRC="$(jq -Rr 'fromjson? | select(.reason == "compiler-artifact" and .target.name == "leaderlog_verifier" and ((.target.kind // []) | index("test")) and (.executable != null)) | .executable' <<< "$VERIFIER_JSON" | tr -d '\r' | tail -n 1)"
+          VERIFIER_SRC="${VERIFIER_SRC//\\//}"
+          if [[ "$USE_CROSS" == "true" ]]; then
+            if [[ "$VERIFIER_SRC" == /target/* ]]; then
+              VERIFIER_SRC="target/${VERIFIER_SRC#/target/}"
+            elif [[ "$VERIFIER_SRC" == /project/target/* ]]; then
+              VERIFIER_SRC="target/${VERIFIER_SRC#/project/target/}"
+            fi
+          fi
+          if [[ -z "$VERIFIER_SRC" || ! -f "$VERIFIER_SRC" ]]; then
+            printf "Failed to resolve prebuilt leaderlog_verifier executable: '%s'\n" "$VERIFIER_SRC" >&2
+            exit 1
+          fi
+          VERIFIER_EXT=""
+          if [[ "$TARGET" == *-pc-windows-* ]]; then
+            VERIFIER_EXT=".exe"
+          fi
+          VERIFIER_DEST="${STAGE_TMP}/leaderlog_verifier${VERIFIER_EXT}"
+          cp -- "$VERIFIER_SRC" "$VERIFIER_DEST"
+          chmod 0755 "$VERIFIER_DEST"
+          if [[ ! -s "$VERIFIER_DEST" ]] || [[ "$TARGET" != *-pc-windows-* && ! -x "$VERIFIER_DEST" ]]; then
+            printf "Staged leaderlog_verifier is missing or not executable: '%s'\n" "$VERIFIER_DEST" >&2
+            exit 1
+          fi
+          printf 'VERIFIER_BIN=%s\n' "$VERIFIER_DEST" >> "$GITHUB_ENV"
+
       - name: Build Release (cross)
         if: ${{ matrix.job.use-cross }}
         run: cross build --locked --release --target ${{ matrix.job.target }}
@@ -300,17 +346,35 @@ jobs:
         env:
           TARGET: ${{ matrix.job.target }}
           USE_CROSS: ${{ matrix.job.use-cross }}
+          VERIFIER_BIN: ${{ env.VERIFIER_BIN }}
           GITHUB_REF: ${{ github.ref }}
           GITHUB_REF_NAME: ${{ github.ref_name }}
           GITHUB_SHA: ${{ github.sha }}
         run: |
+          sha256_file() {
+            local target_file="$1"
+            local digest
+            if command -v sha256sum >/dev/null 2>&1; then
+              digest="$(sha256sum "$target_file" | awk '{print tolower($1)}' | tr -d '\r')"
+            else
+              digest="$(shasum -a 256 "$target_file" | awk '{print tolower($1)}' | tr -d '\r')"
+            fi
+            if [[ ! "$digest" =~ ^[0-9a-f]{64}$ ]]; then
+              printf "Invalid SHA-256 digest for %s: '%s'\n" "$target_file" "$digest" >&2
+              return 1
+            fi
+            printf '%s\n' "$digest"
+          }
           TARGET=${TARGET%$'\r'}
           USE_CROSS=${USE_CROSS%$'\r'}
+          VERIFIER_BIN=${VERIFIER_BIN%$'\r'}
+          VERIFIER_BIN="${VERIFIER_BIN//\\//}"
           GITHUB_REF=${GITHUB_REF%$'\r'}
           GITHUB_REF_NAME=${GITHUB_REF_NAME%$'\r'}
           GITHUB_SHA="$(printf '%s' "${GITHUB_SHA%$'\r'}" | tr '[:upper:]' '[:lower:]')"
           BINARY="target/${TARGET}/release/cncli"
           if [[ "$TARGET" == *-pc-windows-* ]]; then BINARY+=".exe"; fi
+          test -f "$BINARY" || { echo "Missing built binary: $BINARY" >&2; exit 1; }
           VERSION_OUTPUT="$("$BINARY" --version | tr -d '\r')"
           printf '%s\n' "$VERSION_OUTPUT"
           "$BINARY" --help
@@ -330,6 +394,10 @@ jobs:
                 echo "Unexpected static glibc symbol __evoke_link_warning_getaddrinfo in $BINARY" >&2
                 exit 1
               }
+              readelf -sW "$BINARY" | awk '/DID_PAUSE_CLOCK|rusqlite.*hooks/ { found = 1 } END { exit(found ? 1 : 0) }' || {
+                echo "Unexpected dev-dependency symbol (DID_PAUSE_CLOCK or rusqlite hooks) in $BINARY" >&2
+                exit 1
+              }
               ;;
             x86_64-unknown-linux-musl|aarch64-unknown-linux-musl)
               prog_headers="$(readelf -lW "$BINARY")"
@@ -342,6 +410,10 @@ jobs:
                 echo "Unexpected dynamic NEEDED entry in static musl binary $BINARY" >&2
                 exit 1
               fi
+              readelf -sW "$BINARY" | awk '/DID_PAUSE_CLOCK|rusqlite.*hooks/ { found = 1 } END { exit(found ? 1 : 0) }' || {
+                echo "Unexpected dev-dependency symbol (DID_PAUSE_CLOCK or rusqlite hooks) in $BINARY" >&2
+                exit 1
+              }
               ;;
           esac
           PROJECT_VERSION="$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "cncli") | .version' | tr -d '\r')"
@@ -365,16 +437,34 @@ jobs:
             printf "Release tag '%s' does not match Cargo.toml version 'v%s'\n" "$GITHUB_REF_NAME" "$PROJECT_VERSION" >&2
             exit 1
           fi
-          if [[ "$USE_CROSS" == "true" ]]; then
-            VERIFIER_TARGET="x86_64-unknown-linux-gnu"
-          else
-            VERIFIER_TARGET="$TARGET"
+          if [[ -z "$VERIFIER_BIN" || ! -f "$VERIFIER_BIN" || ! -s "$VERIFIER_BIN" ]]; then
+            printf "Missing staged leaderlog_verifier executable: '%s'\n" "$VERIFIER_BIN" >&2
+            exit 1
+          fi
+          if [[ "$TARGET" == *-pc-windows-* && "$VERIFIER_BIN" != *.exe ]]; then
+            printf "Expected .exe suffix for Windows verifier binary, got: '%s'\n" "$VERIFIER_BIN" >&2
+            exit 1
+          fi
+          if [[ "$TARGET" != *-pc-windows-* && ! -x "$VERIFIER_BIN" ]]; then
+            printf "Staged leaderlog_verifier is not executable: '%s'\n" "$VERIFIER_BIN" >&2
+            exit 1
+          fi
+          BINARY_SHA256="$(sha256_file "$BINARY")"
+          if [[ "$USE_CROSS" == "true" && ! -e /project && ! -L /project ]]; then
+            sudo ln -s "$PWD" /project
+            trap 'sudo rm -f /project' EXIT
           fi
           if [[ "$TARGET" == "x86_64-unknown-linux-gnu" ]]; then
-            cargo test --locked --release --target "$VERIFIER_TARGET" --test leaderlog_verifier -- --verify-cli --cncli "$BINARY"
+            "$VERIFIER_BIN" --verify-cli --cncli "$BINARY"
           else
-            cargo test --locked --release --target "$VERIFIER_TARGET" --test leaderlog_verifier -- --verify-cli --max-slots 3600 --cncli "$BINARY"
+            "$VERIFIER_BIN" --verify-cli --max-slots 3600 --cncli "$BINARY"
           fi
+          POST_VERIFY_SHA256="$(sha256_file "$BINARY")"
+          if [[ "$POST_VERIFY_SHA256" != "$BINARY_SHA256" ]]; then
+            printf "Release binary SHA-256 changed during smoke verification for %s: before=%s after=%s\n" "$BINARY" "$BINARY_SHA256" "$POST_VERIFY_SHA256" >&2
+            exit 1
+          fi
+          printf 'BINARY_SHA256=%s\n' "$BINARY_SHA256" >> "$GITHUB_ENV"
 
       - name: Package
         id: package
@@ -384,11 +474,13 @@ jobs:
           TARGET: ${{ matrix.job.target }}
           LABEL: ${{ matrix.job.label }}
           EXPECTED_CHANNEL: ${{ steps.toolchain.outputs.channel }}
+          BINARY_SHA256: ${{ env.BINARY_SHA256 }}
           GITHUB_REF: ${{ github.ref }}
           GITHUB_REF_NAME: ${{ github.ref_name }}
         run: |
           TARGET=${TARGET%$'\r'}
           LABEL=${LABEL%$'\r'}
+          BINARY_SHA256=${BINARY_SHA256%$'\r'}
           GITHUB_REF=${GITHUB_REF%$'\r'}
           GITHUB_REF_NAME=${GITHUB_REF_NAME%$'\r'}
           META_LINE="$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "cncli") | "\(.name) \(.version) \(.rust_version // "")"' | tr -d '\r')"
@@ -419,6 +511,19 @@ jobs:
 
           BINARY_SRC="target/${TARGET}/release/${BINARY_NAME}"
           test -f "$BINARY_SRC" || { echo "Missing built binary: $BINARY_SRC" >&2; exit 1; }
+          if [[ ! "$BINARY_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+            printf "Missing or invalid BINARY_SHA256 from smoke step: '%s'\n" "$BINARY_SHA256" >&2
+            exit 1
+          fi
+          if command -v sha256sum >/dev/null 2>&1; then
+            ACTUAL_BINARY_SHA256="$(sha256sum "$BINARY_SRC" | awk '{print tolower($1)}' | tr -d '\r')"
+          else
+            ACTUAL_BINARY_SHA256="$(shasum -a 256 "$BINARY_SRC" | awk '{print tolower($1)}' | tr -d '\r')"
+          fi
+          if [[ "$ACTUAL_BINARY_SHA256" != "$BINARY_SHA256" ]]; then
+            printf 'Release binary SHA-256 changed before packaging for %s: expected=%s actual=%s\n' "$BINARY_SRC" "$BINARY_SHA256" "$ACTUAL_BINARY_SHA256" >&2
+            exit 1
+          fi
           cat "$BINARY_SRC" > "$STAGE_DIR/$BINARY_NAME"
           chmod 0755 "$STAGE_DIR/$BINARY_NAME"
 

@@ -87,7 +87,7 @@ compilers or Haskell toolchains (or pass `--max-slots 3600` for the 107 sub-epoc
 
 ```bash
 cargo build --release --locked
-cargo test --release --locked --test leaderlog_verifier -- \
+cargo test --release --locked --target-dir target/verifier --test leaderlog_verifier -- \
   --verify-cli --cncli target/release/cncli
 ```
 
@@ -98,10 +98,10 @@ against the pinned Haskell oracle, and run live differential checks:
 cabal build --project-file=tests/reference/leaderlog/cabal.project exe:jormanager-leaderlog-oracle
 ORACLE=$(cabal list-bin --project-file=tests/reference/leaderlog/cabal.project exe:jormanager-leaderlog-oracle)
 cargo build --release --locked
-cargo test --release --locked --test leaderlog_verifier -- \
+cargo test --release --locked --target-dir target/verifier --test leaderlog_verifier -- \
   --check --ledger-source /path/to/pinned/cardano-ledger --oracle "$ORACLE" \
   --cncli target/release/cncli
-NODE_ORACLE="$ORACLE" cargo test --release --locked --lib live_node_differential -- --ignored
+NODE_ORACLE="$ORACLE" cargo test --release --locked --target-dir target/verifier --lib live_node_differential -- --ignored
 ```
 
 The verifier checks every assigned slot, emitted JSON, SQLite slot list and Blake2b hash

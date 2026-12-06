@@ -268,15 +268,15 @@ done
 cargo build --locked --release
 
 # Replay all 25 committed fixtures (116 CLI runs, including 432,000-slot epochs)
-cargo test --locked --release --test leaderlog_verifier -- \
+cargo test --locked --release --target-dir target/verifier --test leaderlog_verifier -- \
   --verify-cli --cncli target/release/cncli
 
 # Replay the 107 sub-epoch CLI runs (slotCount <= 3600)
-cargo test --locked --release --test leaderlog_verifier -- \
+cargo test --locked --release --target-dir target/verifier --test leaderlog_verifier -- \
   --verify-cli --max-slots 3600 --cncli target/release/cncli
 
 # Add --benchmark for 1 warmup + 5 timed runs of each 432,000-slot fixture
-cargo test --locked --release --test leaderlog_verifier -- \
+cargo test --locked --release --target-dir target/verifier --test leaderlog_verifier -- \
   --verify-cli --benchmark --cncli target/release/cncli
 ```
 
@@ -288,7 +288,7 @@ When updating or re-verifying committed fixtures against a pinned `cardano-ledge
 cabal build --project-file=tests/reference/leaderlog/cabal.project exe:jormanager-leaderlog-oracle
 ORACLE=$(cabal list-bin --project-file=tests/reference/leaderlog/cabal.project exe:jormanager-leaderlog-oracle)
 
-cargo test --locked --release --test leaderlog_verifier -- \
+cargo test --locked --release --target-dir target/verifier --test leaderlog_verifier -- \
   --check --ledger-source /path/to/pinned/cardano-ledger --oracle "$ORACLE" \
   --cncli target/release/cncli
 ```
