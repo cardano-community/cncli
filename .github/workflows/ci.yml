@@ -203,28 +203,65 @@ jobs:
         env:
           EXPECTED_CHANNEL: ${{ steps.toolchain.outputs.channel }}
         run: |
-          actual_rustc="$(unset RUSTUP_TOOLCHAIN && rustc -V | tr -d '\r')"
+          EXPECTED_CHANNEL="${EXPECTED_CHANNEL%$'\r'}"
+          unset RUSTUP_TOOLCHAIN
+          rustup default "$EXPECTED_CHANNEL"
+          toolchains="$(rustup toolchain list --quiet | tr -d '\r')"
+          while IFS= read -r toolchain || [[ -n "$toolchain" ]]; do
+            if [[ -z "$toolchain" ]]; then
+              continue
+            fi
+            if [[ "$toolchain" != "$EXPECTED_CHANNEL" && "$toolchain" != "${EXPECTED_CHANNEL}-"* ]]; then
+              rustup toolchain uninstall "$toolchain" </dev/null
+            fi
+          done <<< "$toolchains"
+          remaining_toolchains="$(rustup toolchain list --quiet | tr -d '\r')"
+          found_pinned=0
+          unexpected_toolchains=()
+          while IFS= read -r toolchain || [[ -n "$toolchain" ]]; do
+            if [[ -z "$toolchain" ]]; then
+              continue
+            fi
+            if [[ "$toolchain" == "$EXPECTED_CHANNEL" || "$toolchain" == "${EXPECTED_CHANNEL}-"* ]]; then
+              found_pinned=1
+            else
+              unexpected_toolchains+=("$toolchain")
+            fi
+          done <<< "$remaining_toolchains"
+          if (( !found_pinned || ${#unexpected_toolchains[@]} > 0 )); then
+            echo "Expected only ${EXPECTED_CHANNEL} host toolchain(s), got: ${remaining_toolchains}" >&2
+            exit 1
+          fi
+          actual_rustc="$(rustc -V | tr -d '\r')"
           if [[ "$actual_rustc" != "rustc ${EXPECTED_CHANNEL} "* ]]; then
             echo "Expected host rustc ${EXPECTED_CHANNEL}, got: ${actual_rustc}" >&2
             exit 1
           fi
-          rust_version="$(unset RUSTUP_TOOLCHAIN && cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "cncli") | .rust_version // ""' | tr -d '\r')"
+          rust_version="$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "cncli") | .rust_version // ""' | tr -d '\r')"
           if [[ "$rust_version" != "$EXPECTED_CHANNEL" ]]; then
             echo "Expected Cargo.toml rust-version ${EXPECTED_CHANNEL}, got: ${rust_version}" >&2
             exit 1
           fi
 
-      - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          key: ${{ matrix.job.target }}
-          cache-on-failure: true
+      - name: Run cargo fmt
+        if: ${{ matrix.job.target == 'x86_64-unknown-linux-gnu' }}
+        run: cargo fmt --all -- --check
 
       - name: Install cross
         if: ${{ matrix.job.use-cross }}
         uses: taiki-e/install-action@25f51f6b1bf4e18876107cece836f4f77ac17c8c # v2.90.7
+        env:
+          CARGO_NET_OFFLINE: "true"
         with:
           tool: cross@0.2.5
+          fallback: none
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.job.target }}
+          cache-bin: false
+          cache-on-failure: false
 
       - name: Verify cross toolchain
         if: ${{ matrix.job.use-cross }}
@@ -256,10 +293,6 @@ jobs:
             echo "Expected cross rustc ${EXPECTED_CHANNEL}, got: ${cross_rustc}" >&2
             exit 1
           fi
-
-      - name: Run cargo fmt
-        if: ${{ matrix.job.target == 'x86_64-unknown-linux-gnu' }}
-        run: cargo fmt --all -- --check
 
       - name: Run cargo clippy (cross)
         if: ${{ matrix.job.use-cross }}
