@@ -734,9 +734,11 @@ async fn sqlite_v4_upgrade_preserves_status_freshness() {
     rusqlite::Connection::open(&db_path)
         .unwrap()
         .execute_batch(
-            "DROP INDEX idx_chain_orphaned_slot_number;
-             DROP INDEX idx_chain_orphaned_block_number;
-             DROP INDEX idx_chain_active_intersect;
+            "CREATE INDEX IF NOT EXISTS idx_chain_slot_number ON chain(slot_number);
+             CREATE INDEX IF NOT EXISTS idx_chain_orphaned_slot_number_681 ON chain(orphaned, slot_number);
+             DROP INDEX IF EXISTS idx_chain_orphaned_slot_number;
+             DROP INDEX IF EXISTS idx_chain_orphaned_block_number;
+             DROP INDEX IF EXISTS idx_chain_active_intersect;
              UPDATE db_version SET version = 4;",
         )
         .unwrap();
@@ -785,7 +787,22 @@ async fn sqlite_v4_upgrade_preserves_status_freshness() {
         assert_eq!(
             db.query_row::<i64, _, _>("SELECT version FROM db_version", [], |row| row.get(0))
                 .unwrap(),
-            6
+            7
+        );
+        let indexes: Vec<String> = db
+            .prepare("SELECT name FROM sqlite_schema WHERE type = 'index' AND tbl_name = 'chain' ORDER BY name")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            indexes,
+            [
+                "idx_chain_active_intersect",
+                "idx_chain_hash",
+                "idx_chain_orphaned_slot_number",
+            ]
         );
         let hashes: Vec<String> = db
             .prepare("SELECT hash FROM chain ORDER BY block_number")
@@ -838,9 +855,9 @@ async fn newly_reached_tip_is_committed_and_already_at_tip_sends_done() {
             rusqlite::Connection::open(&db)
                 .unwrap()
                 .execute_batch(
-                    "DROP INDEX idx_chain_orphaned_slot_number;
-                     DROP INDEX idx_chain_orphaned_block_number;
-                     DROP INDEX idx_chain_active_intersect;
+                    "DROP INDEX IF EXISTS idx_chain_orphaned_slot_number;
+                     DROP INDEX IF EXISTS idx_chain_orphaned_block_number;
+                     DROP INDEX IF EXISTS idx_chain_active_intersect;
                      UPDATE db_version SET version = 4;",
                 )
                 .unwrap();
@@ -869,6 +886,14 @@ async fn newly_reached_tip_is_committed_and_already_at_tip_sends_done() {
         );
         assert!(child.output().await.status.success());
         peer.close().await;
+        if !redb {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            assert_eq!(
+                conn.query_row::<i64, _, _>("SELECT version FROM db_version", [], |row| row.get(0))
+                    .unwrap(),
+                7
+            );
+        }
         validate(&db, &headers[2], "ok").await;
     }
 }
