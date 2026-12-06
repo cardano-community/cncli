@@ -1,5 +1,5 @@
 use super::{redb::RedbBlockStore, sqlite::SqLiteBlockStore, BlockStore};
-use crate::nodeclient::sync::BlockHeader;
+use crate::nodeclient::sync::{BlockHeader, HeaderBytes};
 use pallas_crypto::{hash::Hash, nonce::generate_rolling_nonce};
 use pallas_network::miniprotocols::Point;
 
@@ -7,22 +7,22 @@ pub(crate) fn header(number: u64, slot: u64, hash: u8, parent: u8) -> BlockHeade
     BlockHeader {
         block_number: number,
         slot_number: slot,
-        hash: vec![hash; 32],
-        prev_hash: vec![parent; 32],
-        node_vkey: vec![4; 32],
-        node_vrf_vkey: vec![5; 32],
-        block_vrf_0: vec![],
-        block_vrf_1: vec![],
-        eta_vrf_0: vec![hash; 64],
-        eta_vrf_1: vec![6; 80],
-        leader_vrf_0: vec![7; 64],
-        leader_vrf_1: vec![8; 80],
+        hash: [hash; 32],
+        prev_hash: HeaderBytes::from_slice(&[parent; 32]),
+        node_vkey: HeaderBytes::from_slice(&[4; 32]),
+        node_vrf_vkey: HeaderBytes::from_slice(&[5; 32]),
+        block_vrf_0: HeaderBytes::new(),
+        block_vrf_1: HeaderBytes::new(),
+        eta_vrf_0: HeaderBytes::from_slice(&[hash; 64]),
+        eta_vrf_1: HeaderBytes::from_slice(&[6; 80]),
+        leader_vrf_0: HeaderBytes::from_slice(&[7; 64]),
+        leader_vrf_1: HeaderBytes::from_slice(&[8; 80]),
         block_size: 1,
-        block_body_hash: vec![9; 32],
-        pool_opcert: vec![10; 32],
+        block_body_hash: [9; 32],
+        pool_opcert: HeaderBytes::from_slice(&[10; 32]),
         unknown_0: 0,
         unknown_1: 0,
-        unknown_2: vec![11; 64],
+        unknown_2: HeaderBytes::from_slice(&[11; 64]),
         protocol_major_version: 2,
         protocol_minor_version: 0,
     }
