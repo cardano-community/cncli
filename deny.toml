@@ -1,0 +1,72 @@
+[graph]
+targets = [
+  "x86_64-unknown-linux-gnu",
+  "x86_64-unknown-linux-musl",
+  "aarch64-unknown-linux-musl",
+  "aarch64-apple-darwin",
+  "x86_64-pc-windows-msvc",
+]
+all-features = false
+no-default-features = false
+
+[advisories]
+unmaintained = "all"
+unsound = "all"
+yanked = "deny"
+unused-ignored-advisory = "deny"
+ignore = [
+  { id = "RUSTSEC-2024-0344", reason = "Pinned to curve25519-dalek 3.2.0 via txpipe/vrf and txpipe/curve25519-dalek for Cardano Praos IETF-03 VRF Elligator2 compatibility until upstream vrf_dalek migrates to curve25519-dalek >= 4.1.3", expiry = "2027-03-01" },
+  { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 3.2.0 AVX-512 backend arithmetic bug (dalek-cryptography/curve25519-dalek#934) requires nightly simd_backend and +avx512ifma; cncli builds exclusively on pinned stable rustc 1.100.1 without simd_backend or +avx512ifma", expiry = "2027-03-01" },
+  { id = "RUSTSEC-2025-0141", reason = "bincode 2 is marked unmaintained upstream; replacing bincode in redb blockstore persistence is tracked separately outside lockfile hardening", expiry = "2027-03-01" },
+  { id = "RUSTSEC-2026-0543", reason = "chrono is marked unmaintained upstream; migrating public CLI and serde-aux timestamp handling off chrono is tracked separately", expiry = "2027-03-01" },
+  { id = "RUSTSEC-2026-0555", reason = "chrono-tz is marked unmaintained upstream; migrating leaderlog timezone parsing off chrono-tz is tracked alongside chrono replacement", expiry = "2027-03-01" },
+  { id = "RUSTSEC-2024-0436", reason = "paste is an unmaintained transitive macro dependency pulled in by pinned txpipe/pallas (pallas-traverse 1.5.0-rc.3) until upstream pallas removes paste", expiry = "2027-03-01" },
+]
+
+[licenses]
+confidence-threshold = 0.8
+allow = [
+  "0BSD",
+  "Apache-2.0",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "BSL-1.0",
+  "BlueOak-1.0.0",
+  "CDLA-Permissive-2.0",
+  "ISC",
+  "MIT",
+  "Unicode-3.0",
+  "Unlicense",
+  "Zlib",
+]
+
+[[licenses.clarify]]
+crate = "vrf_dalek@0.1.0"
+expression = "Apache-2.0"
+license-files = [
+  { path = "LICENSE", hash = 0x7b466be4 },
+]
+
+[licenses.private]
+ignore = false
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+highlight = "all"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+required-git-spec = "branch"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = [
+  "https://github.com/txpipe/pallas",
+  "https://github.com/txpipe/vrf",
+  "https://github.com/txpipe/curve25519-dalek",
+]
+
+[sources.allow-org]
+github = []
+gitlab = []
+bitbucket = []

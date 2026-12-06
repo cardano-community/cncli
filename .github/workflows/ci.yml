@@ -7,17 +7,20 @@ on:
     tags:
       - 'v*'
   pull_request:
+  schedule:
+    - cron: '0 6 * * *'
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'schedule' && 'schedule' || github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   lint:
     name: Lint
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-22.04
     steps:
       - name: Checkout sources
@@ -49,8 +52,114 @@ jobs:
           "$RUNNER_TEMP/lint-bin/actionlint" -version
           "$RUNNER_TEMP/lint-bin/actionlint" .github/workflows/ci.yml
 
+  security:
+    name: Security
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Read pinned toolchain
+        id: toolchain
+        shell: bash
+        run: |
+          section_re='^\[([^]]+)\][[:space:]]*(#.*)?$'
+          channel_dq_re='^channel[[:space:]]*=[[:space:]]*"([^"]*)"[[:space:]]*(#.*)?$'
+          channel_sq_re="^channel[[:space:]]*=[[:space:]]*'([^']*)'[[:space:]]*(#.*)?$"
+          semver_re='^[0-9]+\.[0-9]+\.[0-9]+$'
+          in_toolchain=0
+          channel=""
+          while IFS= read -r line || [[ -n "$line" ]]; do
+            line="${line//$'\r'/}"
+            trimmed="${line#"${line%%[![:space:]]*}"}"
+            if [[ -z "$trimmed" || "$trimmed" == \#* ]]; then
+              continue
+            fi
+            if [[ "$trimmed" =~ $section_re ]]; then
+              if [[ "${BASH_REMATCH[1]}" == "toolchain" ]]; then
+                in_toolchain=1
+              else
+                in_toolchain=0
+              fi
+              continue
+            fi
+            if (( in_toolchain )) && { [[ "$trimmed" =~ $channel_dq_re ]] || [[ "$trimmed" =~ $channel_sq_re ]]; }; then
+              if [[ -n "$channel" ]]; then
+                echo "Duplicate toolchain.channel in rust-toolchain.toml" >&2
+                exit 1
+              fi
+              channel="${BASH_REMATCH[1]}"
+            elif (( in_toolchain )) && [[ "$trimmed" =~ ^channel([[:space:]]|=|$) ]]; then
+              echo "Malformed toolchain.channel in rust-toolchain.toml: $trimmed" >&2
+              exit 1
+            fi
+          done < rust-toolchain.toml
+          if [[ ! "$channel" =~ $semver_re ]]; then
+            echo "Expected MAJOR.MINOR.PATCH toolchain.channel in rust-toolchain.toml, got: '$channel'" >&2
+            exit 1
+          fi
+          printf 'channel=%s\n' "$channel" >> "$GITHUB_OUTPUT"
+
+      - name: Install pinned stable toolchain
+        uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # stable action
+        with:
+          toolchain: ${{ steps.toolchain.outputs.channel }}
+
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@25f51f6b1bf4e18876107cece836f4f77ac17c8c # v2.90.7
+        with:
+          tool: cargo-deny@0.22.2
+
+      - name: Verify manifest license, git pins, and compiler guardrails
+        shell: bash
+        env:
+          EXPECTED_CHANNEL: ${{ steps.toolchain.outputs.channel }}
+        run: |
+          set -euo pipefail
+          actual_rustc="$(unset RUSTUP_TOOLCHAIN && rustc -V | tr -d '\r')"
+          if [[ "$actual_rustc" != "rustc ${EXPECTED_CHANNEL} "* || "$actual_rustc" == *-nightly* || "$actual_rustc" == *-dev* ]]; then
+            echo "Expected stable host rustc ${EXPECTED_CHANNEL}, got: ${actual_rustc}" >&2
+            exit 1
+          fi
+          deny_version="$(cargo deny --version | tr -d '\r')"
+          if [[ "$deny_version" != "cargo-deny 0.22.2"* ]]; then
+            echo "Expected cargo-deny 0.22.2, got: ${deny_version}" >&2
+            exit 1
+          fi
+          if grep -Eq 'avx512ifma|simd_backend|curve25519_dalek_backend|target-cpu=native' .cargo/config.toml Cargo.toml; then
+            echo "Forbidden AVX-512 or simd_backend setting in .cargo/config.toml or Cargo.toml" >&2
+            exit 1
+          fi
+          combined_rustflags="${RUSTFLAGS:-}${CARGO_ENCODED_RUSTFLAGS:-}"
+          if [[ "$combined_rustflags" =~ (avx512ifma|simd_backend|curve25519_dalek_backend|target-cpu=native) ]]; then
+            echo "Forbidden AVX-512 or simd_backend flag in RUSTFLAGS" >&2
+            exit 1
+          fi
+          unset RUSTUP_TOOLCHAIN
+          cargo metadata --locked --no-deps --format-version 1 | jq -e --arg expected_rust "$EXPECTED_CHANNEL" '
+            (.packages[] | select(.name == "cncli")) as $pkg
+            | ($pkg.rust_version == $expected_rust)
+            and ($pkg.license == "Apache-2.0")
+            and (
+              [ $pkg.dependencies[] | select(.source != null and (.source | startswith("git+"))) ]
+              | length > 0
+              and all(
+                ((.req | type) == "string" and .req != "*" and (.req | length > 0))
+                and (.source | test("^git\\+https://[^?]+\\?rev=[0-9a-f]{40}$"))
+              )
+            )
+            and (
+              [ $pkg.dependencies[] | select(.name == "curve25519-dalek") ]
+              | all((.features | index("simd_backend")) == null)
+            )
+          ' >/dev/null
+
+      - name: Run cargo-deny policy check
+        run: cargo deny --locked check advisories licenses sources bans
+
   build:
     name: Build (${{ matrix.job.target }})
+    if: github.event_name != 'schedule'
     strategy:
       fail-fast: false
       matrix:
@@ -785,7 +894,7 @@ jobs:
   release:
     name: Publish verified release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [lint, build]
+    needs: [lint, build, security]
     runs-on: ubuntu-22.04
     environment: release
     permissions:
