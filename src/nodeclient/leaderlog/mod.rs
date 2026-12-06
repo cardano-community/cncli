@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 use tracing::{debug, error, info};
 
+mod curve25519;
 mod deserialize;
 mod election;
 mod rational;
