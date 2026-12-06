@@ -5,7 +5,8 @@
 - `rust-toolchain.toml` is the single source of truth for the pinned `MAJOR.MINOR.PATCH` stable Rust compiler (`1.100.1`) and required components (`rustfmt`, `clippy`).
 - `Cargo.toml` `package.rust-version` must match `toolchain.channel` in `rust-toolchain.toml` (`1.100.1`).
 - Do not switch `rust-toolchain.toml` to floating channels (`stable`, `nightly`, or `MAJOR.MINOR`) or hardcode `cargo +<version>` overrides in documentation or scripts. Let `rustup` resolve the compiler from `rust-toolchain.toml`.
-- `.github/workflows/ci.yml` parses `toolchain.channel` directly from `rust-toolchain.toml` and verifies the active host compiler, `Cargo.toml` `rust_version`, and `cross` container compiler.
+- `.github/workflows/ci.yml` parses `toolchain.channel` directly from `rust-toolchain.toml`, sets `rustup default` to that pinned channel and prunes every non-pinned host toolchain in `jobs.build` so `Swatinem/rust-cache` compiler hashes stay stable across runner updates, and verifies the active host compiler, `Cargo.toml` `rust_version`, and `cross` container compiler.
+- In `jobs.build`, fast steps that do not compile workspace dependencies (`Run cargo fmt` and `Install cross` with `fallback: none` and step-scoped `CARGO_NET_OFFLINE: "true"`) run before `Cache Cargo artifacts` (`cache-bin: false`, `cache-on-failure: false`), while `Verify cross toolchain` runs after cache restore because `cross rustc --lib` compiles dependencies. Dependency caches are saved only when all build, lint, test, and smoke verification steps pass.
 - Keep `Cargo.lock` unchanged unless intentionally updating dependencies (`--locked` is enforced across CI).
 
 ## Supported Release Targets
@@ -34,7 +35,14 @@ cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[] | sel
 # Expected output: 1.100.1
 ```
 
-When verifying the `x86_64-unknown-linux-musl` `cross` container compiler, pass `-vV` via `cross rustc` (because `cross 0.2.5` intercepts bare `-V` and `--version` flags on the host). Note that `cross 0.2.5` runs `rustup toolchain add` on the host first and prints an indented status banner (`  1.100.1-... unchanged - rustc ...`) to stdout before the container's `rustc -vV` block, so automated checks must inspect the unindented `rustc 1.100.1 ` and `release: 1.100.1` lines rather than assuming `rustc` appears on line 1 of stdout:
+On ephemeral CI runners (`jobs.build`), `Verify active host toolchain` sets `rustup default` to the pinned channel, uninstalls preinstalled non-pinned toolchains (anything outside `<channel>` and `<channel>-*`, such as floating `stable-*`), and re-checks `rustup toolchain list --quiet` (stripping `\r` for Windows `rustup.exe` compatibility) before `Cache Cargo artifacts` computes toolchain hashes:
+
+```bash
+(unset RUSTUP_TOOLCHAIN && rustup toolchain list --quiet | tr -d '\r')
+# Expected in CI after pruning: only 1.100.1 or 1.100.1-<host>
+```
+
+`Install cross` (`fallback: none`, step-scoped `CARGO_NET_OFFLINE: "true"`) runs ahead of `Cache Cargo artifacts` so `cross --version` skips crate downloads and `${CARGO_HOME}/bin/cross` is excluded from cache archives, whereas `Verify cross toolchain` runs after `Cache Cargo artifacts` because `cross rustc --locked --release --lib` compiles dependencies. When verifying the `x86_64-unknown-linux-musl` `cross` container compiler, pass `-vV` via `cross rustc` (because `cross 0.2.5` intercepts bare `-V` and `--version` flags on the host). Note that `cross 0.2.5` runs `rustup toolchain add` on the host first and prints an indented status banner (`  1.100.1-... unchanged - rustc ...`) to stdout before the container's `rustc -vV` block, so automated checks must inspect the unindented `rustc 1.100.1 ` and `release: 1.100.1` lines rather than assuming `rustc` appears on line 1 of stdout:
 
 ```bash
 (unset RUSTUP_TOOLCHAIN && cross rustc --locked --release --lib --target x86_64-unknown-linux-musl -- -vV)
