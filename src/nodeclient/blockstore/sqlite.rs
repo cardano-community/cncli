@@ -273,7 +273,7 @@ impl SqLiteBlockStore {
         for pair in pending_blocks.windows(2) {
             if pair[0].block_number.checked_add(1) != Some(pair[1].block_number)
                 || pair[0].slot_number >= pair[1].slot_number
-                || pair[0].hash != pair[1].prev_hash
+                || pair[0].hash.as_slice() != pair[1].prev_hash.as_slice()
             {
                 return Err(Error::DataIntegrity("Non-contiguous pending block batch".into()));
             }
@@ -371,32 +371,32 @@ impl SqLiteBlockStore {
 
             for block in pending_blocks {
                 // calculate rolling nonce (eta_v)
-                let eta_v = generate_rolling_nonce(prev_eta_v, &block.eta_vrf_0);
+                let eta_v = generate_rolling_nonce(prev_eta_v, block.eta_vrf_0.as_slice());
 
                 // blake2b 224 of node_vkey is the pool_id
-                let pool_id = Hasher::<224>::hash(&block.node_vkey);
+                let pool_id = Hasher::<224>::hash(block.node_vkey.as_slice());
 
                 insert_stmt.execute(named_params! {
                     ":block_number" : block.block_number,
                     ":slot_number": block.slot_number,
-                    ":hash" : hex::encode(&block.hash),
-                    ":prev_hash" : hex::encode(&block.prev_hash),
+                    ":hash" : hex::encode(block.hash.as_slice()),
+                    ":prev_hash" : hex::encode(block.prev_hash.as_slice()),
                     ":pool_id" : hex::encode(pool_id),
                     ":eta_v" : hex::encode(eta_v),
-                    ":node_vkey" : hex::encode(&block.node_vkey),
-                    ":node_vrf_vkey" : hex::encode(&block.node_vrf_vkey),
-                    ":block_vrf_0": hex::encode(&block.block_vrf_0),
-                    ":block_vrf_1": hex::encode(&block.block_vrf_1),
-                    ":eta_vrf_0" : hex::encode(&block.eta_vrf_0),
-                    ":eta_vrf_1" : hex::encode(&block.eta_vrf_1),
-                    ":leader_vrf_0" : hex::encode(&block.leader_vrf_0),
-                    ":leader_vrf_1" : hex::encode(&block.leader_vrf_1),
+                    ":node_vkey" : hex::encode(block.node_vkey.as_slice()),
+                    ":node_vrf_vkey" : hex::encode(block.node_vrf_vkey.as_slice()),
+                    ":block_vrf_0": hex::encode(block.block_vrf_0.as_slice()),
+                    ":block_vrf_1": hex::encode(block.block_vrf_1.as_slice()),
+                    ":eta_vrf_0" : hex::encode(block.eta_vrf_0.as_slice()),
+                    ":eta_vrf_1" : hex::encode(block.eta_vrf_1.as_slice()),
+                    ":leader_vrf_0" : hex::encode(block.leader_vrf_0.as_slice()),
+                    ":leader_vrf_1" : hex::encode(block.leader_vrf_1.as_slice()),
                     ":block_size" : block.block_size,
-                    ":block_body_hash" : hex::encode(&block.block_body_hash),
-                    ":pool_opcert" : hex::encode(&block.pool_opcert),
+                    ":block_body_hash" : hex::encode(block.block_body_hash.as_slice()),
+                    ":pool_opcert" : hex::encode(block.pool_opcert.as_slice()),
                     ":unknown_0" : block.unknown_0,
                     ":unknown_1" : block.unknown_1,
-                    ":unknown_2" : hex::encode(&block.unknown_2),
+                    ":unknown_2" : hex::encode(block.unknown_2.as_slice()),
                     ":protocol_major_version" : block.protocol_major_version,
                     ":protocol_minor_version" : block.protocol_minor_version,
                 })?;
@@ -820,25 +820,26 @@ mod tests {
     }
 
     fn header(number: u64, slot: u64, hash: u8, parent: u8) -> BlockHeader {
+        use crate::nodeclient::sync::HeaderBytes;
         BlockHeader {
             block_number: number,
             slot_number: slot,
-            hash: vec![hash; 32],
-            prev_hash: vec![parent; 32],
-            node_vkey: vec![4; 32],
-            node_vrf_vkey: vec![5; 32],
-            block_vrf_0: vec![],
-            block_vrf_1: vec![],
-            eta_vrf_0: vec![hash; 32],
-            eta_vrf_1: vec![6; 80],
-            leader_vrf_0: vec![7; 32],
-            leader_vrf_1: vec![8; 80],
+            hash: [hash; 32],
+            prev_hash: HeaderBytes::from_slice(&[parent; 32]),
+            node_vkey: HeaderBytes::from_slice(&[4; 32]),
+            node_vrf_vkey: HeaderBytes::from_slice(&[5; 32]),
+            block_vrf_0: HeaderBytes::new(),
+            block_vrf_1: HeaderBytes::new(),
+            eta_vrf_0: HeaderBytes::from_slice(&[hash; 32]),
+            eta_vrf_1: HeaderBytes::from_slice(&[6; 80]),
+            leader_vrf_0: HeaderBytes::from_slice(&[7; 32]),
+            leader_vrf_1: HeaderBytes::from_slice(&[8; 80]),
             block_size: 0,
-            block_body_hash: vec![9; 32],
-            pool_opcert: vec![],
+            block_body_hash: [9; 32],
+            pool_opcert: HeaderBytes::new(),
             unknown_0: 0,
             unknown_1: 0,
-            unknown_2: vec![],
+            unknown_2: HeaderBytes::new(),
             protocol_major_version: 2,
             protocol_minor_version: 0,
         }
@@ -1055,7 +1056,7 @@ mod tests {
         let eta_vrf_1 = hex::encode(&template.eta_vrf_1);
         let leader_vrf_0 = hex::encode(&template.leader_vrf_0);
         let leader_vrf_1 = hex::encode(&template.leader_vrf_1);
-        let block_body_hash = hex::encode(&template.block_body_hash);
+        let block_body_hash = hex::encode(template.block_body_hash);
         let pool_id = hex::encode(Hasher::<224>::hash(&template.node_vkey));
         {
             let tx = store.db.transaction().unwrap();
@@ -1170,8 +1171,9 @@ mod tests {
 
         let genesis = "00".repeat(32);
         let mut extension = header(BLOCKS + 1, TIP + 20, 23, 0);
-        extension.hash = hex::decode(format!("{:064x}", BLOCKS + 1)).unwrap();
-        extension.prev_hash = hex::decode(format!("{BLOCKS:064x}")).unwrap();
+        extension.hash = hex::decode(format!("{:064x}", BLOCKS + 1)).unwrap().try_into().unwrap();
+        extension.prev_hash =
+            crate::nodeclient::sync::HeaderBytes::from_slice(&hex::decode(format!("{BLOCKS:064x}")).unwrap());
         let expected_nonce = generate_rolling_nonce(nonce(BLOCKS), &extension.eta_vrf_0);
         let ((), work) = sqlite_work(&mut store, |store| {
             store.sql_save_block(std::slice::from_ref(&extension), &genesis)
@@ -1181,12 +1183,12 @@ mod tests {
         assert_eq!(store.sql_get_tip_slot_number().unwrap(), TIP + 20);
         assert_eq!(store.sql_get_eta_v_before_slot(TIP + 21).unwrap(), expected_nonce);
 
-        let point = Point::Specific(TIP, extension.prev_hash.clone());
+        let point = Point::Specific(TIP, extension.prev_hash.to_vec());
         let ((), work) = sqlite_work(&mut store, |store| store.sql_rollback_to(&point));
         eprintln!("rollback suffix: {work} sampled VM operations");
         assert!(work < 10_000, "rollback used {work} VM operations");
         assert_eq!(store.sql_get_tip_slot_number().unwrap(), TIP);
-        let extension_hash = hex::encode(&extension.hash);
+        let extension_hash = hex::encode(extension.hash);
         assert!(store.sql_find_block_by_hash(&extension_hash).unwrap().unwrap().orphaned);
 
         let mut replacement = header(BLOCKS + 1, TIP + 40, 42, 0);
@@ -1199,7 +1201,7 @@ mod tests {
         assert!(store.sql_find_block_by_hash(&extension_hash).unwrap().unwrap().orphaned);
         assert!(
             !store
-                .sql_find_block_by_hash(&hex::encode(&replacement.hash))
+                .sql_find_block_by_hash(&hex::encode(replacement.hash))
                 .unwrap()
                 .unwrap()
                 .orphaned
@@ -1278,8 +1280,8 @@ mod tests {
             Err(Error::Sqlite(_))
         ));
         assert_eq!(pending.len(), 2);
-        assert_eq!(pending[0].hash, vec![12; 32]);
-        assert_eq!(pending[1].hash, vec![13; 32]);
+        assert_eq!(pending[0].hash, [12; 32]);
+        assert_eq!(pending[1].hash, [13; 32]);
         assert_eq!(chain_state(&store), before);
         store.db.execute_batch("DROP TRIGGER fail_second").unwrap();
         store.sql_save_block(&pending, &genesis).unwrap();
@@ -1857,8 +1859,9 @@ mod tests {
 
         let genesis = "00".repeat(32);
         let mut extension = header(BLOCKS + 1, 20 * (BLOCKS + 1), 23, 0);
-        extension.hash = hex::decode(format!("{:064x}", BLOCKS + 1)).unwrap();
-        extension.prev_hash = hex::decode(format!("{BLOCKS:064x}")).unwrap();
+        extension.hash = hex::decode(format!("{:064x}", BLOCKS + 1)).unwrap().try_into().unwrap();
+        extension.prev_hash =
+            crate::nodeclient::sync::HeaderBytes::from_slice(&hex::decode(format!("{BLOCKS:064x}")).unwrap());
         let append_steps = sqlite_exact_steps(&mut store, &mut |s| {
             s.sql_save_block(std::slice::from_ref(&extension), &genesis)
         });
@@ -1868,7 +1871,7 @@ mod tests {
             "append exact VDBE steps {append_steps} exceeded v7 bound (< 170)"
         );
 
-        let rollback_point = Point::Specific(20 * BLOCKS, extension.prev_hash.clone());
+        let rollback_point = Point::Specific(20 * BLOCKS, extension.prev_hash.to_vec());
         let rollback_steps = sqlite_exact_steps(&mut store, &mut |s| s.sql_rollback_to(&rollback_point));
         eprintln!("300k specific rollback exact VDBE steps: {rollback_steps}");
         assert!(
@@ -1884,14 +1887,18 @@ mod tests {
             .map(|offset| {
                 let number = SEEDED_BLOCKS + offset;
                 let mut blk = header(number, 20 * number, (number % 251) as u8, 0);
-                blk.hash = Hasher::<256>::hash(&number.to_be_bytes()).as_slice().to_vec();
-                blk.node_vkey = Hasher::<256>::hash(&(number ^ 0x55aa_55aa).to_be_bytes())
-                    .as_slice()
-                    .to_vec();
+                blk.hash = *Hasher::<256>::hash(&number.to_be_bytes());
+                blk.node_vkey = crate::nodeclient::sync::HeaderBytes::from_slice(
+                    Hasher::<256>::hash(&(number ^ 0x55aa_55aa).to_be_bytes()).as_slice(),
+                );
                 blk.prev_hash = if offset == 1 {
-                    hex::decode(format!("{SEEDED_BLOCKS:064x}")).unwrap()
+                    crate::nodeclient::sync::HeaderBytes::from_slice(
+                        &hex::decode(format!("{SEEDED_BLOCKS:064x}")).unwrap(),
+                    )
                 } else {
-                    Hasher::<256>::hash(&(number - 1).to_be_bytes()).as_slice().to_vec()
+                    crate::nodeclient::sync::HeaderBytes::from_slice(
+                        Hasher::<256>::hash(&(number - 1).to_be_bytes()).as_slice(),
+                    )
                 };
                 blk
             })
@@ -1987,11 +1994,13 @@ mod tests {
         let initial_batch: Vec<BlockHeader> = (1..=1024_u64)
             .map(|number| {
                 let mut blk = header(number, 20 * number, (number % 251) as u8, 0);
-                blk.hash = Hasher::<256>::hash(&number.to_be_bytes()).as_slice().to_vec();
+                blk.hash = *Hasher::<256>::hash(&number.to_be_bytes());
                 blk.prev_hash = if number == 1 {
-                    vec![0; 32]
+                    crate::nodeclient::sync::HeaderBytes::from_slice(&[0; 32])
                 } else {
-                    Hasher::<256>::hash(&(number - 1).to_be_bytes()).as_slice().to_vec()
+                    crate::nodeclient::sync::HeaderBytes::from_slice(
+                        Hasher::<256>::hash(&(number - 1).to_be_bytes()).as_slice(),
+                    )
                 };
                 blk
             })
@@ -1999,8 +2008,10 @@ mod tests {
         let reuse_batch: Vec<BlockHeader> = (1025..=1152_u64)
             .map(|number| {
                 let mut blk = header(number, 20 * number, (number % 251) as u8, 0);
-                blk.hash = Hasher::<256>::hash(&number.to_be_bytes()).as_slice().to_vec();
-                blk.prev_hash = Hasher::<256>::hash(&(number - 1).to_be_bytes()).as_slice().to_vec();
+                blk.hash = *Hasher::<256>::hash(&number.to_be_bytes());
+                blk.prev_hash = crate::nodeclient::sync::HeaderBytes::from_slice(
+                    Hasher::<256>::hash(&(number - 1).to_be_bytes()).as_slice(),
+                );
                 blk
             })
             .collect();
