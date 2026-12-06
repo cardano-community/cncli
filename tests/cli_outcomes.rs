@@ -1258,3 +1258,78 @@ async fn pool_stake_cli_preserves_flags_and_validates_name_before_connect() {
         let _ = fs::remove_dir_all(&sock_dir);
     }
 }
+
+#[tokio::test]
+async fn validate_supports_full_and_partial_hashes_case_rules_and_missing_inputs() {
+    let dir = FixtureDir::new();
+    let headers = chain();
+    for redb in [false, true] {
+        let db = dir.0.join(if redb { "validate.redb" } else { "validate.db" });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut child = sync(&db, listener.local_addr().unwrap().port(), redb, false);
+        let mut peer = Peer::accept(&listener).await;
+        let tip = Tip(headers[2].point.clone(), 3);
+        peer.intersect(Point::Origin, tip.clone()).await;
+        for header in &headers {
+            peer.forward(header, &tip).await;
+        }
+        peer.next().await;
+        bounded(peer.chain.send_roll_backward(headers[1].point.clone(), tip))
+            .await
+            .unwrap();
+        peer.next().await;
+        bounded(peer.chain.send_await_reply()).await.unwrap();
+        child.stop();
+        peer.close().await;
+
+        let db_str = db.to_str().unwrap();
+
+        // Active block: full hash, even prefix, and odd prefix.
+        for query in [&headers[1].hash[..], &headers[1].hash[..8], &headers[1].hash[..9]] {
+            let output = run(&["validate", "--db", db_str, "--hash", query]).await;
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            let body = json(&output);
+            assert_eq!(body["status"], "ok");
+            assert_eq!(body["block_number"], headers[1].number.to_string());
+            assert_eq!(body["slot_number"], headers[1].slot.to_string());
+            assert_eq!(body["hash"], headers[1].hash);
+            assert_eq!(body["prev_hash"], headers[0].hash);
+            assert!(body["pool_id"].as_str().is_some_and(|s| s.len() == 56));
+            assert!(body["leader_vrf"].as_str().is_some_and(|s| !s.is_empty()));
+        }
+
+        // Orphaned block: full hash, even prefix, and odd prefix.
+        for query in [&headers[2].hash[..], &headers[2].hash[..8], &headers[2].hash[..9]] {
+            let output = run(&["validate", "--db", db_str, "--hash", query]).await;
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            let body = json(&output);
+            assert_eq!(body["status"], "orphaned");
+            assert_eq!(body["block_number"], headers[2].number.to_string());
+            assert_eq!(body["slot_number"], headers[2].slot.to_string());
+            assert_eq!(body["hash"], headers[2].hash);
+            assert_eq!(body["prev_hash"], headers[1].hash);
+            assert!(body["pool_id"].as_str().is_some_and(|s| s.len() == 56));
+            assert!(body["leader_vrf"].as_str().is_some_and(|s| !s.is_empty()));
+        }
+
+        // Uppercase matching is supported in SQLite and rejected as not-found in Redb.
+        let upper_full = headers[0].hash.to_ascii_uppercase();
+        let upper_out = run(&["validate", "--db", db_str, "--hash", &upper_full]).await;
+        if redb {
+            let err_body = error(&upper_out);
+            assert_eq!(err_body["errorMessage"], "Block not found");
+        } else {
+            assert!(upper_out.status.success());
+            let body = json(&upper_out);
+            assert_eq!(body["status"], "ok");
+            assert_eq!(body["hash"], headers[0].hash);
+        }
+
+        // Missing, non-hex, and overlong 65-char hashes return exit 1 not-found JSON (not clap exit 2).
+        let overlong = format!("{}0", headers[0].hash);
+        for missing in ["ba53ba11ffffffff", "not-hex!", &overlong] {
+            let err_body = error(&run(&["validate", "--db", db_str, "--hash", missing]).await);
+            assert_eq!(err_body["errorMessage"], "Block not found");
+        }
+    }
+}

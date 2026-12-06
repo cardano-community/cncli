@@ -39,6 +39,29 @@ impl SqLiteBlockStore {
         WHERE orphaned = 0 \
           AND block_number IN (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19) \
         ORDER BY block_number DESC";
+    const EMPTY_HASH_PREFIX_SQL: &'static str = "\
+        SELECT block_number, slot_number, hash, prev_hash, pool_id, leader_vrf_0, orphaned \
+        FROM chain INDEXED BY idx_chain_orphaned \
+        ORDER BY orphaned ASC, id ASC \
+        LIMIT 1";
+    const EXACT_HASH_SQL: &'static str = "\
+        SELECT block_number, slot_number, hash, prev_hash, pool_id, leader_vrf_0, orphaned \
+        FROM chain INDEXED BY idx_chain_hash \
+        WHERE hash = ?1 \
+        ORDER BY orphaned ASC, id ASC \
+        LIMIT 1";
+    const RANGE_HASH_SQL: &'static str = "\
+        SELECT block_number, slot_number, hash, prev_hash, pool_id, leader_vrf_0, orphaned \
+        FROM chain INDEXED BY idx_chain_hash \
+        WHERE hash >= ?1 AND hash < ?2 \
+        ORDER BY orphaned ASC, id ASC \
+        LIMIT 1";
+    const WILDCARD_HASH_SQL: &'static str = "\
+        SELECT block_number, slot_number, hash, prev_hash, pool_id, leader_vrf_0, orphaned \
+        FROM chain \
+        WHERE hash LIKE ?1 \
+        ORDER BY orphaned ASC, id ASC \
+        LIMIT 1";
 
     pub fn new(db_path: &Path) -> Result<SqLiteBlockStore, Error> {
         debug!("Opening database");
@@ -474,24 +497,68 @@ impl SqLiteBlockStore {
         Ok(blocks)
     }
 
+    fn row_to_block(row: &rusqlite::Row<'_>) -> rusqlite::Result<Block> {
+        Ok(Block {
+            block_number: row.get(0)?,
+            slot_number: row.get(1)?,
+            hash: row.get(2)?,
+            prev_hash: row.get(3)?,
+            pool_id: row.get(4)?,
+            leader_vrf: row.get(5)?,
+            orphaned: row.get(6)?,
+        })
+    }
+
+    fn ascii_hex_prefix_upper_bound(lower: &str) -> String {
+        let mut bytes = lower.as_bytes().to_vec();
+        let last = bytes.last_mut().expect("non-empty ASCII hex prefix");
+        *last += 1;
+        String::from_utf8(bytes).expect("incremented ASCII hex byte remains valid UTF-8")
+    }
+
     fn sql_find_block_by_hash(&mut self, hash_start: &str) -> Result<Option<Block>, Error> {
-        let db = &self.db;
-        let like = format!("{hash_start}%");
-        Ok(db.query_row(
-            "SELECT block_number,slot_number,hash,prev_hash,pool_id,leader_vrf_0,orphaned FROM chain WHERE hash LIKE ? ORDER BY orphaned ASC",
-            [&like],
-            |row| {
-                Ok(Block {
-                    block_number: row.get(0)?,
-                    slot_number: row.get(1)?,
-                    hash: row.get(2)?,
-                    prev_hash: row.get(3)?,
-                    pool_id: row.get(4)?,
-                    leader_vrf: row.get(5)?,
-                    orphaned: row.get(6)?,
-                })
-            },
-        ).optional()?)
+        if hash_start.is_empty() || hash_start.bytes().all(|b| b == b'%') {
+            return Ok(self
+                .db
+                .prepare_cached(Self::EMPTY_HASH_PREFIX_SQL)?
+                .query_row([], Self::row_to_block)
+                .optional()?);
+        }
+
+        if hash_start.bytes().all(|b| b.is_ascii_hexdigit()) {
+            if hash_start.len() > 64 {
+                return Ok(None);
+            }
+            let lower = hash_start.to_ascii_lowercase();
+            if lower.len() == 64 {
+                return Ok(self
+                    .db
+                    .prepare_cached(Self::EXACT_HASH_SQL)?
+                    .query_row([&lower], Self::row_to_block)
+                    .optional()?);
+            }
+            let upper = Self::ascii_hex_prefix_upper_bound(&lower);
+            return Ok(self
+                .db
+                .prepare_cached(Self::RANGE_HASH_SQL)?
+                .query_row([&lower, &upper], Self::row_to_block)
+                .optional()?);
+        }
+
+        if hash_start
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() || b == b'%' || b == b'_')
+            && hash_start.bytes().filter(|&b| b != b'%').count() <= 64
+        {
+            let like = format!("{hash_start}%");
+            return Ok(self
+                .db
+                .prepare_cached(Self::WILDCARD_HASH_SQL)?
+                .query_row([&like], Self::row_to_block)
+                .optional()?);
+        }
+
+        Ok(None)
     }
 
     fn sql_get_tip_slot_number(&mut self) -> Result<u64, Error> {
@@ -1020,6 +1087,38 @@ mod tests {
         eprintln!("previous-hash boundary: {work} sampled VM operations");
         assert_eq!(prev_hash, Hash::from_str(&format!("{:064x}", BLOCKS - 2)).unwrap());
         assert!(work < 10_000, "previous-hash boundary used {work} VM operations");
+
+        let active_tip_hash = format!("{BLOCKS:064x}");
+        let (found_active, work) = sqlite_work(&mut store, |store| {
+            store.sql_find_block_by_hash(&active_tip_hash.to_ascii_uppercase())
+        });
+        eprintln!("find active full hash: {work} sampled VM operations");
+        let found_active = found_active.unwrap();
+        assert_eq!(found_active.block_number, BLOCKS);
+        assert!(!found_active.orphaned);
+        assert!(work < 10_000, "active full-hash lookup used {work} VM operations");
+
+        let orphan_full_hash = "ff".repeat(32);
+        let (found_orphan, work) = sqlite_work(&mut store, |store| store.sql_find_block_by_hash(&orphan_full_hash));
+        eprintln!("find orphaned full hash: {work} sampled VM operations");
+        let found_orphan = found_orphan.unwrap();
+        assert_eq!(found_orphan.block_number, BLOCKS + 1);
+        assert!(found_orphan.orphaned);
+        assert!(work < 10_000, "orphaned full-hash lookup used {work} VM operations");
+
+        for prefix in [&active_tip_hash[..62], &active_tip_hash[..63], "ff", "fff"] {
+            let (found_prefix, work) = sqlite_work(&mut store, |store| store.sql_find_block_by_hash(prefix));
+            eprintln!("find prefix {prefix:?}: {work} sampled VM operations");
+            assert!(found_prefix.is_some(), "expected match for prefix {prefix:?}");
+            assert!(work < 10_000, "prefix lookup {prefix:?} used {work} VM operations");
+        }
+
+        for missing in ["ee".repeat(32).as_str(), "deadbeef", "e"] {
+            let (found_missing, work) = sqlite_work(&mut store, |store| store.sql_find_block_by_hash(missing));
+            eprintln!("find missing {missing:?}: {work} sampled VM operations");
+            assert!(found_missing.is_none());
+            assert!(work < 10_000, "missing lookup {missing:?} used {work} VM operations");
+        }
 
         let (blocks, work) = sqlite_work(&mut store, SqLiteBlockStore::sql_load_blocks);
         eprintln!("ordered active blocks: {work} sampled VM operations");
@@ -1626,6 +1725,219 @@ mod tests {
             let expected_number = BLOCKS - offset;
             let expected_hash = hex::decode(format!("{expected_number:064x}")).unwrap();
             assert_eq!(checkpoints[idx], (20 * expected_number, expected_hash));
+        }
+    }
+
+    #[test]
+    fn find_block_by_hash_uses_index_and_preserves_tie_breaking_case_and_edge_inputs() {
+        let fixture = Fixture::new();
+        let mut store = SqLiteBlockStore::new(&fixture.db_path()).unwrap();
+
+        for (sql, params) in [
+            (SqLiteBlockStore::EXACT_HASH_SQL, vec!["01".repeat(32)]),
+            (
+                SqLiteBlockStore::RANGE_HASH_SQL,
+                vec!["01ab".to_string(), "01ac".to_string()],
+            ),
+        ] {
+            let plan_details: Vec<String> = store
+                .db
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap()
+                .query_map(rusqlite::params_from_iter(params), |row| row.get::<_, String>(3))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            eprintln!("EXPLAIN QUERY PLAN for {sql}: {plan_details:?}");
+            assert!(
+                plan_details
+                    .iter()
+                    .any(|detail| detail.contains("SEARCH chain USING INDEX idx_chain_hash")),
+                "expected SEARCH chain USING INDEX idx_chain_hash in {plan_details:?}"
+            );
+        }
+
+        let empty_plan: Vec<String> = store
+            .db
+            .prepare(&format!(
+                "EXPLAIN QUERY PLAN {}",
+                SqLiteBlockStore::EMPTY_HASH_PREFIX_SQL
+            ))
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(
+            empty_plan
+                .iter()
+                .any(|detail| detail.contains("USING INDEX idx_chain_orphaned")),
+            "expected USING INDEX idx_chain_orphaned in {empty_plan:?}"
+        );
+
+        let insert_row = |store: &SqLiteBlockStore, block_number: u64, slot: u64, hash: &str, orphaned: bool| {
+            store
+                .db
+                .execute(
+                    "INSERT INTO chain (
+                     block_number, slot_number, hash, prev_hash, eta_v,
+                     node_vkey, node_vrf_vkey, eta_vrf_0, eta_vrf_1, leader_vrf_0, leader_vrf_1,
+                     block_size, block_body_hash, pool_opcert, unknown_0, unknown_1, unknown_2,
+                     protocol_major_version, protocol_minor_version, pool_id, block_vrf_0, block_vrf_1, orphaned)
+                     VALUES (?1, ?2, ?3, ?4, ?4, '', '', '', '', ?5, '',
+                     0, '', '', 0, 0, '', 2, 0, ?6, '', '', ?7)",
+                    rusqlite::params![
+                        block_number,
+                        slot,
+                        hash,
+                        "00".repeat(32),
+                        format!("vrf-{block_number}"),
+                        format!("pool-{block_number}"),
+                        orphaned,
+                    ],
+                )
+                .unwrap();
+        };
+
+        // Empty store returns None for all inputs.
+        assert!(store.sql_find_block_by_hash("").unwrap().is_none());
+        assert!(store.sql_find_block_by_hash("00").unwrap().is_none());
+
+        // Orphaned block inserted first with smaller hash, active block inserted second with larger hash:
+        // active block must win on prefix "aa".
+        let orphan_aa = format!("aa00{}", "11".repeat(30));
+        let active_aa = format!("aaff{}", "22".repeat(30));
+        insert_row(&store, 1, 10, &orphan_aa, true);
+        insert_row(&store, 2, 20, &active_aa, false);
+        let matched_aa = store.sql_find_block_by_hash("aa").unwrap().unwrap();
+        assert_eq!(matched_aa.hash, active_aa);
+        assert!(!matched_aa.orphaned);
+
+        // Two active blocks sharing prefix "bb", larger hash inserted first (smaller id):
+        // earlier insertion id must win over smaller lexicographical hash.
+        let first_active_bb = format!("bbff{}", "33".repeat(30));
+        let second_active_bb = format!("bb00{}", "44".repeat(30));
+        insert_row(&store, 3, 30, &first_active_bb, false);
+        insert_row(&store, 4, 40, &second_active_bb, false);
+        let matched_bb = store.sql_find_block_by_hash("bb").unwrap().unwrap();
+        assert_eq!(matched_bb.hash, first_active_bb);
+
+        // Two orphaned blocks sharing prefix "cc", larger hash inserted first: earlier id wins.
+        let first_orphan_cc = format!("ccff{}", "55".repeat(30));
+        let second_orphan_cc = format!("cc00{}", "66".repeat(30));
+        insert_row(&store, 5, 50, &first_orphan_cc, true);
+        insert_row(&store, 6, 60, &second_orphan_cc, true);
+        let matched_cc = store.sql_find_block_by_hash("cc").unwrap().unwrap();
+        assert_eq!(matched_cc.hash, first_orphan_cc);
+        assert!(matched_cc.orphaned);
+
+        // ASCII '9' -> ':' and 'f' -> 'g' half-open bound edges, plus odd/even and uppercase matching.
+        let hash_09 = format!("09ff{}", "77".repeat(30));
+        let hash_0a = format!("0a00{}", "88".repeat(30));
+        let hash_ff = "ff".repeat(32);
+        insert_row(&store, 7, 70, &hash_09, false);
+        insert_row(&store, 8, 80, &hash_0a, false);
+        insert_row(&store, 9, 90, &hash_ff, true);
+
+        assert_eq!(store.sql_find_block_by_hash("09").unwrap().unwrap().hash, hash_09);
+        assert_eq!(store.sql_find_block_by_hash("09f").unwrap().unwrap().hash, hash_09);
+        assert_eq!(store.sql_find_block_by_hash("09FF").unwrap().unwrap().hash, hash_09);
+        assert_eq!(
+            store
+                .sql_find_block_by_hash(&hash_09.to_ascii_uppercase())
+                .unwrap()
+                .unwrap()
+                .hash,
+            hash_09
+        );
+        assert_eq!(store.sql_find_block_by_hash("0A0").unwrap().unwrap().hash, hash_0a);
+        assert_eq!(store.sql_find_block_by_hash("f").unwrap().unwrap().hash, hash_ff);
+        assert_eq!(store.sql_find_block_by_hash("FF").unwrap().unwrap().hash, hash_ff);
+        assert_eq!(store.sql_find_block_by_hash("FfF").unwrap().unwrap().hash, hash_ff);
+
+        // Empty prefix and LIKE wildcards preserve existing SQLite return values.
+        assert_eq!(store.sql_find_block_by_hash("").unwrap().unwrap().hash, active_aa);
+        assert_eq!(store.sql_find_block_by_hash("%").unwrap().unwrap().hash, active_aa);
+        assert_eq!(store.sql_find_block_by_hash("_").unwrap().unwrap().hash, active_aa);
+        assert_eq!(store.sql_find_block_by_hash("09_f").unwrap().unwrap().hash, hash_09);
+
+        // Non-hex and 65-character inputs return Ok(None).
+        for invalid in [
+            "zzzz",
+            "09g0",
+            "not_hex",
+            "0x09ff",
+            &format!("{hash_09}0"),
+            &"f".repeat(65),
+        ] {
+            assert!(
+                store.sql_find_block_by_hash(invalid).unwrap().is_none(),
+                "expected None for {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn v5_uniform_hash_store_bounds_short_prefix_and_missing_lookups() {
+        const BLOCKS: u64 = 100_000;
+        let fixture = Fixture::new();
+        let mut store = fixture.v5_store();
+        let target_active_hash = hex::encode(Hasher::<256>::hash(&BLOCKS.to_be_bytes()));
+        let orphan_hash = "ff".repeat(32);
+        {
+            let tx = store.db.transaction().unwrap();
+            {
+                let mut insert = tx
+                    .prepare(
+                        "INSERT INTO chain (
+                         block_number, slot_number, hash, prev_hash, eta_v,
+                         node_vkey, node_vrf_vkey, eta_vrf_0, eta_vrf_1, leader_vrf_0, leader_vrf_1,
+                         block_size, block_body_hash, pool_opcert, unknown_0, unknown_1, unknown_2,
+                         protocol_major_version, protocol_minor_version, pool_id, block_vrf_0, block_vrf_1, orphaned)
+                         VALUES (?1, ?2, ?3, ?4, ?4, '', '', '', '', '', '',
+                         0, '', '', 0, 0, '', 2, 0, '', '', '', ?5)",
+                    )
+                    .unwrap();
+                let zero_hash = "00".repeat(32);
+                for number in 1..=BLOCKS {
+                    let hash = hex::encode(Hasher::<256>::hash(&number.to_be_bytes()));
+                    insert
+                        .execute(rusqlite::params![number, 20 * number, hash, &zero_hash, 0])
+                        .unwrap();
+                }
+                insert
+                    .execute(rusqlite::params![
+                        BLOCKS + 1,
+                        20 * (BLOCKS + 1),
+                        &orphan_hash,
+                        &zero_hash,
+                        1,
+                    ])
+                    .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        drop(store);
+
+        let mut store = SqLiteBlockStore::new(&fixture.db_path()).unwrap();
+        for query in [
+            target_active_hash.as_str(),
+            &target_active_hash[..6],
+            &target_active_hash[..7],
+            &target_active_hash[..7].to_ascii_uppercase(),
+            orphan_hash.as_str(),
+            "fffff",
+            "",
+        ] {
+            let (found, work) = sqlite_work(&mut store, |store| store.sql_find_block_by_hash(query));
+            assert!(found.is_some(), "expected match for {query:?}");
+            assert!(work < 10_000, "query {query:?} used {work} VM operations");
+        }
+
+        for missing in ["zzzz", &"a".repeat(65)] {
+            let (found, work) = sqlite_work(&mut store, |store| store.sql_find_block_by_hash(missing));
+            assert!(found.is_none());
+            assert_eq!(work, 0);
         }
     }
 }
