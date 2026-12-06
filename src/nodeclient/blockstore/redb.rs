@@ -117,6 +117,7 @@ struct ChainRecord {
 std::thread_local! {
     static CHAIN_RECORD_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static ACTIVE_BLOCK_INDEX_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static HASH_INDEX_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl Value for ChainRecord {
@@ -588,28 +589,144 @@ impl RedbBlockStore {
         Ok(blocks)
     }
 
-    fn redb_find_block_by_hash(&mut self, hash_start: &str) -> Result<Option<Block>, Error> {
-        let read_tx = self.db.begin_read()?;
-        let chain_table = read_tx.open_table(CHAIN_TABLE)?;
-        let mut chain_iter = chain_table.iter()?;
-        while let Some(record) = chain_iter.next_back() {
-            let (_, chain_record) = record?;
-            let chain_record: ChainRecord = chain_record.value();
-            if hex::encode(&chain_record.hash).starts_with(hash_start) {
-                let block = Block {
-                    block_number: chain_record.block_number,
-                    slot_number: chain_record.slot_number,
-                    hash: hex::encode(&chain_record.hash),
-                    prev_hash: hex::encode(&chain_record.prev_hash),
-                    pool_id: hex::encode(&chain_record.pool_id),
-                    leader_vrf: hex::encode(&chain_record.leader_vrf_0),
-                    orphaned: chain_record.orphaned,
-                };
-                return Ok(Some(block));
-            }
+    fn decode_lowercase_hex_nibble(byte: u8) -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            _ => None,
+        }
+    }
+
+    fn lowercase_hex_prefix_bounds(hash_start: &str) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
+        if hash_start.is_empty() || hash_start.len() >= 64 {
+            return None;
+        }
+        let (pairs, rem) = hash_start.as_bytes().as_chunks::<2>();
+        let full_bytes = pairs.len();
+        let mut lower = Vec::with_capacity(full_bytes + rem.len());
+        for &[hi_byte, lo_byte] in pairs {
+            let hi = Self::decode_lowercase_hex_nibble(hi_byte)?;
+            let lo = Self::decode_lowercase_hex_nibble(lo_byte)?;
+            lower.push((hi << 4) | lo);
         }
 
-        Ok(None)
+        if let &[last_byte] = rem {
+            let last_nibble = Self::decode_lowercase_hex_nibble(last_byte)?;
+            lower.push(last_nibble << 4);
+            if last_nibble < 0x0f {
+                let mut upper = lower.clone();
+                *upper.last_mut()? = (last_nibble + 1) << 4;
+                return Some((lower, Some(upper)));
+            }
+            let carry_pos = lower[..full_bytes].iter().rposition(|&b| b < 0xff);
+            let upper = carry_pos.map(|pos| {
+                let mut prefix = lower[..=pos].to_vec();
+                prefix[pos] += 1;
+                prefix
+            });
+            return Some((lower, upper));
+        }
+
+        let carry_pos = lower.iter().rposition(|&b| b < 0xff);
+        let upper = carry_pos.map(|pos| {
+            let mut prefix = lower[..=pos].to_vec();
+            prefix[pos] += 1;
+            prefix
+        });
+        Some((lower, upper))
+    }
+
+    fn block_from_record(chain_record: ChainRecord) -> Block {
+        Block {
+            block_number: chain_record.block_number,
+            slot_number: chain_record.slot_number,
+            hash: hex::encode(&chain_record.hash),
+            prev_hash: hex::encode(&chain_record.prev_hash),
+            pool_id: hex::encode(&chain_record.pool_id),
+            leader_vrf: hex::encode(&chain_record.leader_vrf_0),
+            orphaned: chain_record.orphaned,
+        }
+    }
+
+    fn redb_find_block_by_hash(&mut self, hash_start: &str) -> Result<Option<Block>, Error> {
+        if hash_start.len() > 64
+            || !hash_start
+                .bytes()
+                .all(|b| Self::decode_lowercase_hex_nibble(b).is_some())
+        {
+            return Ok(None);
+        }
+
+        let read_tx = self.db.begin_read()?;
+        let chain_table = read_tx.open_table(CHAIN_TABLE)?;
+        if hash_start.is_empty() {
+            let Some(entry) = chain_table.last()? else {
+                return Ok(None);
+            };
+            return Ok(Some(Self::block_from_record(entry.1.value())));
+        }
+
+        let hash_index = read_tx.open_multimap_table(CHAIN_TABLE_HASH_INDEX)?;
+        #[cfg(test)]
+        HASH_INDEX_LOOKUPS.with(|count| count.set(count.get() + 1));
+
+        let selected: Option<(u128, Vec<u8>)> = if hash_start.len() == 64 {
+            let mut exact = [0u8; 32];
+            hex::decode_to_slice(hash_start, &mut exact)?;
+            let mut keys = hash_index.get(exact.as_slice())?;
+            keys.next_back().transpose()?.map(|key| (key.value(), exact.to_vec()))
+        } else {
+            let (lower, upper) =
+                Self::lowercase_hex_prefix_bounds(hash_start).expect("validated 1..64 lowercase hex prefix");
+            let range = match upper.as_deref() {
+                Some(upper_bytes) => hash_index.range::<&[u8]>((
+                    std::ops::Bound::Included(lower.as_slice()),
+                    std::ops::Bound::Excluded(upper_bytes),
+                ))?,
+                None => hash_index
+                    .range::<&[u8]>((std::ops::Bound::Included(lower.as_slice()), std::ops::Bound::Unbounded))?,
+            };
+            let mut best: Option<(u128, Vec<u8>)> = None;
+            for entry in range {
+                let (indexed_hash, mut keys) = entry?;
+                let Some(max_for_hash) = keys.next_back().transpose()? else {
+                    continue;
+                };
+                let candidate_key = max_for_hash.value();
+                match &mut best {
+                    None => {
+                        best = Some((candidate_key, indexed_hash.value().to_vec()));
+                    }
+                    Some((best_key, best_hash)) => {
+                        if candidate_key == *best_key && indexed_hash.value() != best_hash.as_slice() {
+                            return Err(Error::DataIntegrity(
+                                "Hash index maps multiple hashes to one block".into(),
+                            ));
+                        }
+                        if candidate_key > *best_key {
+                            *best_key = candidate_key;
+                            best_hash.clear();
+                            best_hash.extend_from_slice(indexed_hash.value());
+                        }
+                    }
+                }
+            }
+            best
+        };
+
+        let Some((key, expected_hash)) = selected else {
+            return Ok(None);
+        };
+
+        let chain_record = chain_table
+            .get(key)?
+            .ok_or_else(|| Error::DataIntegrity("Hash index references a missing block".into()))?
+            .value();
+        if expected_hash.len() != 32 || chain_record.hash.as_slice() != expected_hash.as_slice() {
+            return Err(Error::DataIntegrity("Hash index does not match block hash".into()));
+        }
+
+        Ok(Some(Self::block_from_record(chain_record)))
     }
 
     fn redb_get_tip_slot_number(&mut self) -> Result<u64, Error> {
@@ -1609,5 +1726,329 @@ mod tests {
             expected_hash[24..].copy_from_slice(&expected_number.to_be_bytes());
             assert_eq!(checkpoints[idx], (20 * expected_number, expected_hash));
         }
+    }
+
+    fn make_chain_record(block_number: u64, slot_number: u64, hash: Vec<u8>, orphaned: bool) -> ChainRecord {
+        ChainRecord {
+            block_number,
+            slot_number,
+            hash,
+            prev_hash: vec![0x11; 32],
+            pool_id: vec![0x22; 28],
+            eta_v: vec![0x33; 32],
+            node_vkey: vec![0x44; 32],
+            node_vrf_vkey: vec![0x55; 32],
+            block_vrf_0: vec![],
+            block_vrf_1: vec![],
+            eta_vrf_0: vec![0x66; 32],
+            eta_vrf_1: vec![],
+            leader_vrf_0: vec![0x77; 32],
+            leader_vrf_1: vec![],
+            block_size: 0,
+            block_body_hash: vec![0x88; 32],
+            pool_opcert: vec![],
+            unknown_0: 0,
+            unknown_1: 0,
+            unknown_2: vec![],
+            protocol_major_version: 2,
+            protocol_minor_version: 0,
+            orphaned,
+        }
+    }
+
+    #[test]
+    fn find_block_by_hash_queries_hash_index_in_descending_key_order_and_bounds_decodes() {
+        let fixture = Fixture::new();
+        let mut store = RedbBlockStore::new(&fixture.path()).unwrap();
+
+        // Empty store returns Ok(None) with 0 decodes.
+        CHAIN_RECORD_DECODES.with(|c| c.set(0));
+        assert!(store.redb_find_block_by_hash("").unwrap().is_none());
+        assert!(store.redb_find_block_by_hash("00").unwrap().is_none());
+        assert_eq!(CHAIN_RECORD_DECODES.with(|c| c.get()), 0);
+
+        let mut hash_ab_low = vec![0xab; 32];
+        hash_ab_low[1] = 0x10;
+        let mut hash_ab_high = vec![0xab; 32];
+        hash_ab_high[1] = 0xf4;
+
+        let mut hash_0aff = vec![0x00; 32];
+        hash_0aff[0] = 0x0a;
+        hash_0aff[1] = 0xff;
+        hash_0aff[2] = 0x12;
+
+        let mut hash_0cf0 = vec![0x00; 32];
+        hash_0cf0[0] = 0x0c;
+        hash_0cf0[1] = 0xf0;
+
+        let mut hash_0cff = vec![0x00; 32];
+        hash_0cff[0] = 0x0c;
+        hash_0cff[1] = 0xff;
+
+        let mut hash_0d00 = vec![0x00; 32];
+        hash_0d00[0] = 0x0d;
+        hash_0d00[1] = 0x00;
+
+        let mut hash_f0 = vec![0x00; 32];
+        hash_f0[0] = 0xf0;
+        hash_f0[1] = 0x23;
+
+        let mut hash_ff_mid = vec![0xff; 32];
+        hash_ff_mid[1] = 0x01;
+
+        let hash_ff_max = vec![0xff; 32];
+
+        {
+            let write_tx = store.db.begin_write().unwrap();
+            {
+                let mut chain_table = write_tx.open_table(CHAIN_TABLE).unwrap();
+                let mut hash_index = write_tx.open_multimap_table(CHAIN_TABLE_HASH_INDEX).unwrap();
+
+                // Smaller hash bytes at higher u128 key (900) vs larger hash bytes at lower u128 key (100):
+                // prefix "ab" must pick key 900 (descending u128 order), not hash_ab_high!
+                for (key, number, slot, hash, orphaned) in [
+                    (900_u128, 1_u64, 10_u64, hash_ab_low.clone(), false),
+                    (100_u128, 2_u64, 20_u64, hash_ab_high.clone(), true),
+                    (200_u128, 3_u64, 30_u64, hash_0aff.clone(), false),
+                    (300_u128, 4_u64, 40_u64, hash_0cf0.clone(), false),
+                    (400_u128, 5_u64, 50_u64, hash_0cff.clone(), true),
+                    (500_u128, 6_u64, 60_u64, hash_0d00.clone(), false),
+                    (600_u128, 7_u64, 70_u64, hash_f0.clone(), false),
+                    (u128::MAX - 1, 8_u64, 80_u64, hash_ff_mid.clone(), true),
+                    (700_u128, 9_u64, 90_u64, hash_ff_max.clone(), false),
+                    // Duplicate hash entry with higher u128 key on hash_ab_high when queried specifically:
+                    (950_u128, 10_u64, 100_u64, hash_ab_high.clone(), false),
+                ] {
+                    chain_table
+                        .insert(key, make_chain_record(number, slot, hash.clone(), orphaned))
+                        .unwrap();
+                    hash_index.insert(hash.as_slice(), key).unwrap();
+                }
+            }
+            write_tx.commit().unwrap();
+        }
+
+        let mut assert_lookup = |query: &str, expected_block_number: Option<u64>, expected_orphaned: bool| {
+            CHAIN_RECORD_DECODES.with(|c| c.set(0));
+            HASH_INDEX_LOOKUPS.with(|c| c.set(0));
+            let result = store.redb_find_block_by_hash(query).unwrap();
+            let decodes = CHAIN_RECORD_DECODES.with(|c| c.get());
+            let lookups = HASH_INDEX_LOOKUPS.with(|c| c.get());
+            assert_eq!(lookups, 1, "expected 1 hash index lookup for {query:?}");
+            match expected_block_number {
+                Some(number) => {
+                    let block = result.unwrap_or_else(|| panic!("expected match for {query:?}"));
+                    assert_eq!(block.block_number, number, "wrong block for {query:?}");
+                    assert_eq!(block.orphaned, expected_orphaned, "wrong orphan flag for {query:?}");
+                    assert_eq!(decodes, 1, "expected 1 ChainRecord decode for {query:?}, got {decodes}");
+                }
+                None => {
+                    assert!(result.is_none(), "expected None for {query:?}");
+                    assert_eq!(
+                        decodes, 0,
+                        "expected 0 ChainRecord decodes for {query:?}, got {decodes}"
+                    );
+                }
+            }
+        };
+
+        // Exact 64-char lookups (including duplicate hash picking key 950 over key 100).
+        assert_lookup(&hex::encode(&hash_ab_low), Some(1), false);
+        assert_lookup(&hex::encode(&hash_ab_high), Some(10), false);
+        assert_lookup(&hex::encode(&hash_ff_max), Some(9), false);
+
+        // Even and odd prefix lookups selecting highest u128 key (950 > 900 > 100 for "ab"; 900 for "ab1").
+        assert_lookup("ab", Some(10), false);
+        assert_lookup("ab1", Some(1), false);
+        assert_lookup("abf", Some(10), false);
+
+        // Carry across 0xff bytes on even and odd prefixes without bleeding into 0x0b or 0x0d.
+        assert_lookup("0aff", Some(3), false);
+        assert_lookup("0aff1", Some(3), false);
+        assert_lookup("0cf", Some(5), true);
+        assert_lookup("0cf0", Some(4), false);
+        assert_lookup("0cff", Some(5), true);
+        assert_lookup("0d", Some(6), false);
+
+        // 0xff-prefixed odd and even lookups using unbounded upper bound, picking u128::MAX - 1 (block 8) over 700 (block 9).
+        assert_lookup("f", Some(8), true);
+        assert_lookup("f0", Some(7), false);
+        assert_lookup("ff", Some(8), true);
+        assert_lookup("ff0", Some(8), true);
+        assert_lookup("fff", Some(9), false);
+        assert_lookup("ffff", Some(9), false);
+
+        // Missing full, even, odd, and 0xff-adjacent lookups decode zero records.
+        assert_lookup(&"ee".repeat(32), None, false);
+        assert_lookup("0b", None, false);
+        assert_lookup("0ce", None, false);
+        assert_lookup("ff2", None, false);
+
+        // Empty prefix selects highest u128 key (u128::MAX - 1 -> block 8) with 1 decode.
+        CHAIN_RECORD_DECODES.with(|c| c.set(0));
+        let empty_match = store.redb_find_block_by_hash("").unwrap().unwrap();
+        assert_eq!(empty_match.block_number, 8);
+        assert_eq!(CHAIN_RECORD_DECODES.with(|c| c.get()), 1);
+
+        // Uppercase, non-hex, wildcard, and 65-char inputs return Ok(None) with 0 index lookups and 0 decodes.
+        for invalid in [
+            "AB",
+            "Ab1",
+            &hex::encode(&hash_ab_low).to_ascii_uppercase(),
+            "zzzz",
+            "0g",
+            "%",
+            "_",
+            &format!("{}0", hex::encode(&hash_ab_low)),
+            &"f".repeat(65),
+        ] {
+            CHAIN_RECORD_DECODES.with(|c| c.set(0));
+            HASH_INDEX_LOOKUPS.with(|c| c.set(0));
+            assert!(
+                store.redb_find_block_by_hash(invalid).unwrap().is_none(),
+                "expected None for {invalid:?}"
+            );
+            assert_eq!(CHAIN_RECORD_DECODES.with(|c| c.get()), 0);
+            assert_eq!(HASH_INDEX_LOOKUPS.with(|c| c.get()), 0);
+        }
+    }
+
+    #[test]
+    fn v1_large_store_bounds_hash_lookup_decodes_to_at_most_one() {
+        const BLOCKS: u64 = 100_000;
+        let fixture = Fixture::new();
+        let store = RedbBlockStore::new(&fixture.path()).unwrap();
+        let target_hash = Hasher::<256>::hash(&BLOCKS.to_be_bytes()).to_vec();
+        let target_hex = hex::encode(&target_hash);
+        {
+            let write_tx = store.db.begin_write().unwrap();
+            {
+                let mut chain_table = write_tx.open_table(CHAIN_TABLE).unwrap();
+                let mut slot_index = write_tx.open_multimap_table(CHAIN_TABLE_SLOT_INDEX).unwrap();
+                let mut hash_index = write_tx.open_multimap_table(CHAIN_TABLE_HASH_INDEX).unwrap();
+                for number in 1..=BLOCKS {
+                    let hash = Hasher::<256>::hash(&number.to_be_bytes()).to_vec();
+                    let key = number as u128;
+                    chain_table
+                        .insert(key, make_chain_record(number, 20 * number, hash.clone(), false))
+                        .unwrap();
+                    slot_index.insert(20 * number, key).unwrap();
+                    hash_index.insert(hash.as_slice(), key).unwrap();
+                }
+                write_tx.delete_table(CHAIN_ACTIVE_BLOCK_INDEX).unwrap();
+                write_tx
+                    .open_table(VERSION_TABLE)
+                    .unwrap()
+                    .insert("version", 1)
+                    .unwrap();
+            }
+            write_tx.commit().unwrap();
+        }
+        drop(store);
+
+        let mut store = RedbBlockStore::new(&fixture.path()).unwrap();
+        for query in [target_hex.as_str(), &target_hex[..10], &target_hex[..11]] {
+            CHAIN_RECORD_DECODES.with(|c| c.set(0));
+            let block = store.redb_find_block_by_hash(query).unwrap().unwrap();
+            assert_eq!(block.block_number, BLOCKS);
+            assert_eq!(CHAIN_RECORD_DECODES.with(|c| c.get()), 1);
+        }
+
+        for missing in ["ff".repeat(32).as_str(), "ffffffffffff"] {
+            CHAIN_RECORD_DECODES.with(|c| c.set(0));
+            assert!(store.redb_find_block_by_hash(missing).unwrap().is_none());
+            assert_eq!(CHAIN_RECORD_DECODES.with(|c| c.get()), 0);
+        }
+    }
+
+    #[test]
+    fn broken_hash_index_fails_closed_with_data_integrity() {
+        let genesis = "00".repeat(32);
+
+        // 1. Missing CHAIN_TABLE entry referenced by CHAIN_TABLE_HASH_INDEX.
+        let fixture = Fixture::new();
+        let mut store = RedbBlockStore::new(&fixture.path()).unwrap();
+        store.redb_save_block(&[header(1, 10, 0xab, 0)], &genesis).unwrap();
+        let dangling_hash = [0xcd_u8; 32];
+        {
+            let tx = store.db.begin_write().unwrap();
+            tx.open_multimap_table(CHAIN_TABLE_HASH_INDEX)
+                .unwrap()
+                .insert(dangling_hash.as_slice(), u128::MAX)
+                .unwrap();
+            tx.commit().unwrap();
+        }
+        assert!(matches!(
+            store.redb_find_block_by_hash(&hex::encode(dangling_hash)),
+            Err(Error::DataIntegrity(_))
+        ));
+        assert!(matches!(
+            store.redb_find_block_by_hash("cd"),
+            Err(Error::DataIntegrity(_))
+        ));
+        assert!(matches!(
+            store.redb_find_block_by_hash("cdcd"),
+            Err(Error::DataIntegrity(_))
+        ));
+
+        // 2. Mismatched record hash in CHAIN_TABLE (including when still sharing the queried prefix).
+        let fixture = Fixture::new();
+        let mut store = RedbBlockStore::new(&fixture.path()).unwrap();
+        store.redb_save_block(&[header(1, 10, 0xef, 0)], &genesis).unwrap();
+        let original_hex = hex::encode([0xef_u8; 32]);
+        {
+            let tx = store.db.begin_write().unwrap();
+            {
+                let mut table = tx.open_table(CHAIN_TABLE).unwrap();
+                let (key, mut record) = {
+                    let row = table.iter().unwrap().next().unwrap().unwrap();
+                    (row.0.value(), row.1.value())
+                };
+                record.hash[31] ^= 0x01; // Still starts with "ef...", but differs from indexed 32-byte hash!
+                table.insert(key, record).unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        assert!(matches!(
+            store.redb_find_block_by_hash(&original_hex),
+            Err(Error::DataIntegrity(_))
+        ));
+        assert!(matches!(
+            store.redb_find_block_by_hash("ef"),
+            Err(Error::DataIntegrity(_))
+        ));
+        assert!(matches!(
+            store.redb_find_block_by_hash("efe"),
+            Err(Error::DataIntegrity(_))
+        ));
+
+        // 3. Multiple distinct hashes in CHAIN_TABLE_HASH_INDEX pointing to the same u128 key.
+        let fixture = Fixture::new();
+        let mut store = RedbBlockStore::new(&fixture.path()).unwrap();
+        store.redb_save_block(&[header(1, 10, 0x12, 0)], &genesis).unwrap();
+        {
+            let tx = store.db.begin_write().unwrap();
+            let key = tx
+                .open_table(CHAIN_TABLE)
+                .unwrap()
+                .iter()
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .0
+                .value();
+            let mut other_hash = [0x12_u8; 32];
+            other_hash[1] = 0x99;
+            tx.open_multimap_table(CHAIN_TABLE_HASH_INDEX)
+                .unwrap()
+                .insert(other_hash.as_slice(), key)
+                .unwrap();
+            tx.commit().unwrap();
+        }
+        assert!(matches!(
+            store.redb_find_block_by_hash("12"),
+            Err(Error::DataIntegrity(_))
+        ));
     }
 }
