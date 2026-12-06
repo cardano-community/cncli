@@ -186,13 +186,18 @@ impl PoolToolNotifier {
     fn request_for(&self, header: &BlockHeader) -> Result<reqwest::RequestBuilder, super::Error> {
         let node_version = self.node_version.borrow();
         let (endpoint, leader_vrf_proof, block_vrf, block_vrf_proof) = if header.block_vrf_0.is_empty() {
-            ("/v0/sendstats", Some(hex::encode(&header.leader_vrf_1)), None, None)
+            (
+                "/v0/sendstats",
+                Some(hex::encode(header.leader_vrf_1.as_slice())),
+                None,
+                None,
+            )
         } else {
             (
                 "/v1/sendstats",
                 None,
-                Some(hex::encode(&header.block_vrf_0)),
-                Some(hex::encode(&header.block_vrf_1)),
+                Some(hex::encode(header.block_vrf_0.as_slice())),
+                Some(hex::encode(header.block_vrf_1.as_slice())),
             )
         };
         let body = serde_json::to_string(&PooltoolStats {
@@ -204,13 +209,13 @@ impl PoolToolNotifier {
                 at: Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
                 block_no: header.block_number,
                 slot_no: header.slot_number,
-                block_hash: hex::encode(&header.hash),
-                parent_hash: hex::encode(&header.prev_hash),
-                leader_vrf: hex::encode(&header.leader_vrf_0),
+                block_hash: hex::encode(header.hash.as_slice()),
+                parent_hash: hex::encode(header.prev_hash.as_slice()),
+                leader_vrf: hex::encode(header.leader_vrf_0.as_slice()),
                 leader_vrf_proof,
                 block_vrf,
                 block_vrf_proof,
-                node_v_key: hex::encode(&header.node_vkey),
+                node_v_key: hex::encode(header.node_vkey.as_slice()),
                 protocol_major_version: header.protocol_major_version,
                 protocol_minor_version: header.protocol_minor_version,
                 platform: "cncli",
@@ -419,25 +424,30 @@ mod tests {
         notifier_with_pool("短", node_version, base_url)
     }
     fn header(number: u64, v1: bool) -> BlockHeader {
+        use crate::nodeclient::sync::HeaderBytes;
         BlockHeader {
             block_number: number,
             slot_number: 100,
-            hash: vec![1; 32],
-            prev_hash: vec![2; 32],
-            node_vkey: vec![3; 32],
-            node_vrf_vkey: vec![],
-            block_vrf_0: if v1 { vec![4; 32] } else { vec![] },
-            block_vrf_1: vec![5; 32],
-            eta_vrf_0: vec![],
-            eta_vrf_1: vec![],
-            leader_vrf_0: vec![6; 32],
-            leader_vrf_1: vec![7; 32],
+            hash: [1; 32],
+            prev_hash: HeaderBytes::from_slice(&[2; 32]),
+            node_vkey: HeaderBytes::from_slice(&[3; 32]),
+            node_vrf_vkey: HeaderBytes::new(),
+            block_vrf_0: if v1 {
+                HeaderBytes::from_slice(&[4; 32])
+            } else {
+                HeaderBytes::new()
+            },
+            block_vrf_1: HeaderBytes::from_slice(&[5; 32]),
+            eta_vrf_0: HeaderBytes::new(),
+            eta_vrf_1: HeaderBytes::new(),
+            leader_vrf_0: HeaderBytes::from_slice(&[6; 32]),
+            leader_vrf_1: HeaderBytes::from_slice(&[7; 32]),
             block_size: 0,
-            block_body_hash: vec![],
-            pool_opcert: vec![],
+            block_body_hash: [0; 32],
+            pool_opcert: HeaderBytes::new(),
             unknown_0: 0,
             unknown_1: 0,
-            unknown_2: vec![],
+            unknown_2: HeaderBytes::new(),
             protocol_major_version: 8,
             protocol_minor_version: 0,
         }
@@ -1038,5 +1048,115 @@ mod tests {
         .unwrap();
         assert_eq!(get_pooltool_config(&path).unwrap().pools.len(), 1);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn tip_headers_with_skipped_eta_vrf_emit_identical_v0_and_v1_request_bodies() {
+        use crate::nodeclient::blockstore::{self, Block, BlockStore};
+        use crate::nodeclient::sync::{ChainObserver, ChainSink};
+        use pallas_crypto::hash::Hash;
+        use pallas_network::miniprotocols::chainsync::{HeaderContent, Tip};
+        use pallas_network::miniprotocols::Point;
+
+        struct CaptureStore(Arc<Mutex<Vec<BlockHeader>>>);
+        impl BlockStore for CaptureStore {
+            fn save_block(&mut self, pending_blocks: &[BlockHeader], _genesis: &str) -> Result<(), blockstore::Error> {
+                self.0.lock().unwrap().extend_from_slice(pending_blocks);
+                Ok(())
+            }
+            fn rollback_to(&mut self, _point: &Point) -> Result<(), blockstore::Error> {
+                Ok(())
+            }
+            fn load_blocks(&mut self) -> Result<Vec<(u64, Vec<u8>)>, blockstore::Error> {
+                Ok(Vec::new())
+            }
+            fn load_intersect_blocks(&mut self) -> Result<Vec<(u64, Vec<u8>)>, blockstore::Error> {
+                Ok(Vec::new())
+            }
+            fn find_block_by_hash(&mut self, _hash_start: &str) -> Result<Option<Block>, blockstore::Error> {
+                Ok(None)
+            }
+            fn get_tip_slot_number(&mut self) -> Result<u64, blockstore::Error> {
+                Ok(0)
+            }
+            fn get_eta_v_before_slot(&mut self, _slot: u64) -> Result<Hash<32>, blockstore::Error> {
+                unreachable!()
+            }
+            fn get_prev_hash_before_slot(&mut self, _slot: u64) -> Result<Hash<32>, blockstore::Error> {
+                unreachable!()
+            }
+            fn save_slots(
+                &mut self,
+                _epoch: u64,
+                _pool_id: &str,
+                _slot_qty: u64,
+                _slots: &str,
+                _hash: &str,
+            ) -> Result<(), blockstore::Error> {
+                Ok(())
+            }
+            fn get_current_slots(&mut self, _epoch: u64, _pool_id: &str) -> Result<(u64, String), blockstore::Error> {
+                unreachable!()
+            }
+            fn get_previous_slots(&mut self, _epoch: u64, _pool_id: &str) -> Result<Option<String>, blockstore::Error> {
+                Ok(None)
+            }
+        }
+
+        let (_version_tx, version_rx) = tokio::sync::watch::channel("10.1.4:abcdef".to_owned());
+        let pooltool = notifier(version_rx, "http://127.0.0.1:9".to_owned());
+
+        let shelley_cbor = hex::decode(crate::nodeclient::sync::tests::SHELLEY_HEADER_HEX).unwrap();
+        let conway_cbor = hex::decode(crate::nodeclient::sync::tests::CONWAY_HEADER_HEX).unwrap();
+
+        for (variant, cbor, expected_path) in [
+            (1u8, shelley_cbor, "/v0/sendstats"),
+            (6u8, conway_cbor, "/v1/sendstats"),
+        ] {
+            let content = HeaderContent {
+                variant,
+                byron_prefix: None,
+                cbor,
+            };
+
+            let captured = Arc::new(Mutex::new(Vec::new()));
+            let mut store_observer = ChainObserver::new(
+                ChainSink::Store {
+                    store: Box::new(CaptureStore(Arc::clone(&captured))),
+                    pending: Vec::with_capacity(1),
+                    shelley_genesis_hash: "00".repeat(32),
+                },
+                false,
+            );
+            store_observer
+                .on_roll_forward(&content, &Tip(Point::Origin, 0))
+                .unwrap();
+            let full_header = captured.lock().unwrap().pop().expect("captured store header");
+            assert!(!full_header.eta_vrf_0.is_empty());
+
+            let (tip_tx, tip_rx) = tokio::sync::watch::channel(None);
+            let mut tip_observer = ChainObserver::new(ChainSink::Tip(tip_tx), false);
+            tip_observer
+                .on_roll_forward(&content, &Tip(Point::Origin, 100_000_000))
+                .unwrap();
+            let tip_header = tip_rx.borrow().clone().expect("captured tip header");
+            assert!(tip_header.eta_vrf_0.is_empty());
+            assert!(tip_header.eta_vrf_1.is_empty());
+
+            let full_req = pooltool.request_for(&full_header).unwrap().build().unwrap();
+            let tip_req = pooltool.request_for(&tip_header).unwrap().build().unwrap();
+            assert_eq!(full_req.url().path(), expected_path);
+            assert_eq!(tip_req.url().path(), expected_path);
+
+            let mut full_json: serde_json::Value =
+                serde_json::from_slice(full_req.body().unwrap().as_bytes().unwrap()).unwrap();
+            let mut tip_json: serde_json::Value =
+                serde_json::from_slice(tip_req.body().unwrap().as_bytes().unwrap()).unwrap();
+            assert!(full_json["data"]["at"].as_str().is_some());
+            assert!(tip_json["data"]["at"].as_str().is_some());
+            full_json["data"]["at"] = serde_json::Value::String("fixed-timestamp".to_owned());
+            tip_json["data"]["at"] = serde_json::Value::String("fixed-timestamp".to_owned());
+            assert_eq!(tip_json, full_json);
+        }
     }
 }
