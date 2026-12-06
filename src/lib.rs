@@ -554,6 +554,73 @@ pub async fn start(cmd: &Command) -> Result<(), Box<dyn std::error::Error + Send
 }
 
 #[cfg(test)]
+pub(crate) mod test_alloc {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    pub(crate) struct CountingAllocator;
+
+    std::thread_local! {
+        static COUNTING: Cell<bool> = const { Cell::new(false) };
+        static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    unsafe impl GlobalAlloc for CountingAllocator {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            let _ = COUNTING.try_with(|counting| {
+                if counting.get() {
+                    let _ = ALLOCATIONS.try_with(|allocations| allocations.set(allocations.get() + 1));
+                }
+            });
+            System.alloc(layout)
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            System.dealloc(ptr, layout)
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            let _ = COUNTING.try_with(|counting| {
+                if counting.get() {
+                    let _ = ALLOCATIONS.try_with(|allocations| allocations.set(allocations.get() + 1));
+                }
+            });
+            System.alloc_zeroed(layout)
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            let _ = COUNTING.try_with(|counting| {
+                if counting.get() {
+                    let _ = ALLOCATIONS.try_with(|allocations| allocations.set(allocations.get() + 1));
+                }
+            });
+            System.realloc(ptr, layout, new_size)
+        }
+    }
+
+    pub(crate) fn measure_allocations<T>(f: impl FnOnce() -> T) -> (T, usize) {
+        struct ResetGuard;
+        impl Drop for ResetGuard {
+            fn drop(&mut self) {
+                let _ = COUNTING.try_with(|counting| counting.set(false));
+            }
+        }
+
+        ALLOCATIONS.with(|allocations| allocations.set(0));
+        COUNTING.with(|counting| counting.set(true));
+        let _guard = ResetGuard;
+        let output = f();
+        COUNTING.with(|counting| counting.set(false));
+        let count = ALLOCATIONS.with(Cell::get);
+        (output, count)
+    }
+}
+
+#[cfg(test)]
+#[global_allocator]
+static TEST_GLOBAL_ALLOCATOR: test_alloc::CountingAllocator = test_alloc::CountingAllocator;
+
+#[cfg(test)]
 mod tests {
     use std::ffi::OsStr;
     use std::path::PathBuf;

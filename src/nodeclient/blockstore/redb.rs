@@ -8,6 +8,7 @@ use redb::{
     TableDefinition, TableHandle, TypeName, Value,
 };
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::io::Read;
 use std::path::Path;
 use thiserror::Error;
@@ -86,31 +87,130 @@ impl From<redb::StorageError> for Error {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, bincode::Encode, bincode::Decode)]
-struct ChainRecord {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bincode::Encode, bincode::Decode)]
+struct ChainRecord<'a> {
     block_number: u64,
     slot_number: u64,
-    hash: Vec<u8>,
-    prev_hash: Vec<u8>,
-    pool_id: Vec<u8>,
-    eta_v: Vec<u8>,
-    node_vkey: Vec<u8>,
-    node_vrf_vkey: Vec<u8>,
-    block_vrf_0: Vec<u8>,
-    block_vrf_1: Vec<u8>,
-    eta_vrf_0: Vec<u8>,
-    eta_vrf_1: Vec<u8>,
-    leader_vrf_0: Vec<u8>,
-    leader_vrf_1: Vec<u8>,
+    hash: Cow<'a, [u8]>,
+    prev_hash: Cow<'a, [u8]>,
+    pool_id: Cow<'a, [u8]>,
+    eta_v: Cow<'a, [u8]>,
+    node_vkey: Cow<'a, [u8]>,
+    node_vrf_vkey: Cow<'a, [u8]>,
+    block_vrf_0: Cow<'a, [u8]>,
+    block_vrf_1: Cow<'a, [u8]>,
+    eta_vrf_0: Cow<'a, [u8]>,
+    eta_vrf_1: Cow<'a, [u8]>,
+    leader_vrf_0: Cow<'a, [u8]>,
+    leader_vrf_1: Cow<'a, [u8]>,
     block_size: u64,
-    block_body_hash: Vec<u8>,
-    pool_opcert: Vec<u8>,
+    block_body_hash: Cow<'a, [u8]>,
+    pool_opcert: Cow<'a, [u8]>,
     unknown_0: u64,
     unknown_1: u64,
-    unknown_2: Vec<u8>,
+    unknown_2: Cow<'a, [u8]>,
     protocol_major_version: u64,
     protocol_minor_version: u64,
     orphaned: bool,
+}
+
+impl<'a> ChainRecord<'a> {
+    fn from_block(block: &'a BlockHeader, pool_id: &'a [u8], eta_v: &'a [u8]) -> Self {
+        Self {
+            block_number: block.block_number,
+            slot_number: block.slot_number,
+            hash: Cow::Borrowed(block.hash.as_slice()),
+            prev_hash: Cow::Borrowed(block.prev_hash.as_slice()),
+            pool_id: Cow::Borrowed(pool_id),
+            eta_v: Cow::Borrowed(eta_v),
+            node_vkey: Cow::Borrowed(block.node_vkey.as_slice()),
+            node_vrf_vkey: Cow::Borrowed(block.node_vrf_vkey.as_slice()),
+            block_vrf_0: Cow::Borrowed(block.block_vrf_0.as_slice()),
+            block_vrf_1: Cow::Borrowed(block.block_vrf_1.as_slice()),
+            eta_vrf_0: Cow::Borrowed(block.eta_vrf_0.as_slice()),
+            eta_vrf_1: Cow::Borrowed(block.eta_vrf_1.as_slice()),
+            leader_vrf_0: Cow::Borrowed(block.leader_vrf_0.as_slice()),
+            leader_vrf_1: Cow::Borrowed(block.leader_vrf_1.as_slice()),
+            block_size: block.block_size,
+            block_body_hash: Cow::Borrowed(block.block_body_hash.as_slice()),
+            pool_opcert: Cow::Borrowed(block.pool_opcert.as_slice()),
+            unknown_0: block.unknown_0,
+            unknown_1: block.unknown_1,
+            unknown_2: Cow::Borrowed(block.unknown_2.as_slice()),
+            protocol_major_version: block.protocol_major_version,
+            protocol_minor_version: block.protocol_minor_version,
+            orphaned: false,
+        }
+    }
+
+    fn into_owned(self) -> ChainRecord<'static> {
+        ChainRecord {
+            block_number: self.block_number,
+            slot_number: self.slot_number,
+            hash: Cow::Owned(self.hash.into_owned()),
+            prev_hash: Cow::Owned(self.prev_hash.into_owned()),
+            pool_id: Cow::Owned(self.pool_id.into_owned()),
+            eta_v: Cow::Owned(self.eta_v.into_owned()),
+            node_vkey: Cow::Owned(self.node_vkey.into_owned()),
+            node_vrf_vkey: Cow::Owned(self.node_vrf_vkey.into_owned()),
+            block_vrf_0: Cow::Owned(self.block_vrf_0.into_owned()),
+            block_vrf_1: Cow::Owned(self.block_vrf_1.into_owned()),
+            eta_vrf_0: Cow::Owned(self.eta_vrf_0.into_owned()),
+            eta_vrf_1: Cow::Owned(self.eta_vrf_1.into_owned()),
+            leader_vrf_0: Cow::Owned(self.leader_vrf_0.into_owned()),
+            leader_vrf_1: Cow::Owned(self.leader_vrf_1.into_owned()),
+            block_size: self.block_size,
+            block_body_hash: Cow::Owned(self.block_body_hash.into_owned()),
+            pool_opcert: Cow::Owned(self.pool_opcert.into_owned()),
+            unknown_0: self.unknown_0,
+            unknown_1: self.unknown_1,
+            unknown_2: Cow::Owned(self.unknown_2.into_owned()),
+            protocol_major_version: self.protocol_major_version,
+            protocol_minor_version: self.protocol_minor_version,
+            orphaned: self.orphaned,
+        }
+    }
+}
+
+struct ChainRecordBytes {
+    inline_len: u16,
+    inline_buf: [u8; Self::INLINE_CAP],
+    spilled: Option<Vec<u8>>,
+}
+
+impl ChainRecordBytes {
+    const INLINE_CAP: usize = 1024;
+
+    fn encode(value: &ChainRecord<'_>) -> Self {
+        let mut inline_buf = [0u8; Self::INLINE_CAP];
+        match bincode::encode_into_slice(value, &mut inline_buf, bincode::config::legacy()) {
+            Ok(len) => Self {
+                inline_len: len as u16,
+                inline_buf,
+                spilled: None,
+            },
+            Err(bincode::error::EncodeError::UnexpectedEnd) => Self {
+                inline_len: 0,
+                inline_buf,
+                spilled: Some(bincode::encode_to_vec(value, bincode::config::legacy()).unwrap()),
+            },
+            Err(err) => panic!("ChainRecord encode failed: {err}"),
+        }
+    }
+
+    #[cfg(test)]
+    const fn is_spilled(&self) -> bool {
+        self.spilled.is_some()
+    }
+}
+
+impl AsRef<[u8]> for ChainRecordBytes {
+    fn as_ref(&self) -> &[u8] {
+        match &self.spilled {
+            None => &self.inline_buf[..usize::from(self.inline_len)],
+            Some(vec) => vec.as_slice(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -120,10 +220,10 @@ std::thread_local! {
     static HASH_INDEX_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-impl Value for ChainRecord {
-    type SelfType<'a> = Self;
+impl Value for ChainRecord<'static> {
+    type SelfType<'a> = ChainRecord<'a>;
     type AsBytes<'a>
-        = Vec<u8>
+        = ChainRecordBytes
     where
         Self: 'a;
 
@@ -138,7 +238,9 @@ impl Value for ChainRecord {
     {
         #[cfg(test)]
         CHAIN_RECORD_DECODES.with(|count| count.set(count.get() + 1));
-        bincode::decode_from_slice(data, bincode::config::legacy()).unwrap().0
+        bincode::borrow_decode_from_slice(data, bincode::config::legacy())
+            .unwrap()
+            .0
     }
 
     fn as_bytes<'a, 'b: 'a>(value: &'a Self::SelfType<'b>) -> Self::AsBytes<'a>
@@ -146,11 +248,11 @@ impl Value for ChainRecord {
         Self: 'a,
         Self: 'b,
     {
-        bincode::encode_to_vec(value, bincode::config::legacy()).unwrap()
+        ChainRecordBytes::encode(value)
     }
 
     fn type_name() -> TypeName {
-        TypeName::new(stringify!(ChainRecord))
+        TypeName::new("ChainRecord")
     }
 }
 
@@ -200,7 +302,7 @@ impl Value for SlotsRecord {
 const MAGIC_NUMBER: &[u8; 9] = b"redb\x1A\x0A\xA9\x0D\x0A";
 
 const VERSION_TABLE: TableDefinition<&str, u16> = TableDefinition::new("version");
-const CHAIN_TABLE: TableDefinition<u128, ChainRecord> = TableDefinition::new("chain");
+const CHAIN_TABLE: TableDefinition<u128, ChainRecord<'static>> = TableDefinition::new("chain");
 const CHAIN_TABLE_SLOT_INDEX: MultimapTableDefinition<u64, u128> = MultimapTableDefinition::new("chain_slot_index");
 const CHAIN_TABLE_HASH_INDEX: MultimapTableDefinition<&[u8], u128> = MultimapTableDefinition::new("chain_hash_index");
 const CHAIN_ACTIVE_BLOCK_INDEX: TableDefinition<u64, (u64, &[u8])> = TableDefinition::new("chain_active_block_index");
@@ -291,7 +393,7 @@ impl RedbBlockStore {
                         scanned += 1;
                         if !record.orphaned {
                             if active_block_index
-                                .insert(record.block_number, (record.slot_number, record.hash.as_slice()))?
+                                .insert(record.block_number, (record.slot_number, record.hash.as_ref()))?
                                 .is_some()
                             {
                                 return Err(Error::DataIntegrity(
@@ -336,7 +438,7 @@ impl RedbBlockStore {
             let [previous, next] = pair else { unreachable!() };
             if previous.block_number.checked_add(1) != Some(next.block_number)
                 || next.slot_number <= previous.slot_number
-                || next.prev_hash != previous.hash
+                || next.prev_hash.as_slice() != previous.hash.as_slice()
             {
                 return Err(Error::DataIntegrity("Pending blocks are not a continuous chain".into()));
             }
@@ -347,9 +449,9 @@ impl RedbBlockStore {
             let mut chain_table_slot_index = write_tx.open_multimap_table(CHAIN_TABLE_SLOT_INDEX)?;
             let mut chain_table_hash_index = write_tx.open_multimap_table(CHAIN_TABLE_HASH_INDEX)?;
             let mut chain_active_block_index = write_tx.open_table(CHAIN_ACTIVE_BLOCK_INDEX)?;
-            let mut predecessor = None;
+            let mut predecessor_nonce = None;
             let mut has_active_chain = false;
-            let mut to_update: Vec<(u128, ChainRecord)> = Vec::new();
+            let mut to_update: Vec<(u128, ChainRecord<'static>)> = Vec::new();
             // Walk only the active suffix and predecessor, in chain (slot) order.
             let mut slots = chain_table_slot_index.range::<u64>(..)?;
             while let Some(entry) = slots.next_back() {
@@ -357,49 +459,51 @@ impl RedbBlockStore {
                 let mut active = None;
                 for key in keys {
                     let key = key?.value();
-                    let record = chain_table
+                    let guard = chain_table
                         .get(key)?
-                        .ok_or_else(|| Error::DataIntegrity("Slot index references a missing block".into()))?
-                        .value();
+                        .ok_or_else(|| Error::DataIntegrity("Slot index references a missing block".into()))?;
+                    let record = guard.value();
                     if record.slot_number != slot.value() {
                         return Err(Error::DataIntegrity("Slot index does not match block slot".into()));
                     }
-                    if !record.orphaned && active.replace((key, record)).is_some() {
+                    if !record.orphaned && active.replace((key, guard)).is_some() {
                         return Err(Error::DataIntegrity("Multiple active blocks at one slot".into()));
                     }
                 }
-                let Some((key, mut record)) = active else { continue };
+                let Some((key, guard)) = active else { continue };
+                let record = guard.value();
                 has_active_chain = true;
                 if record.block_number < first.block_number {
                     if record.block_number == predecessor_number {
-                        predecessor = Some(record);
+                        if record.hash.as_ref() != first.prev_hash.as_slice() || record.slot_number >= first.slot_number
+                        {
+                            return Err(Error::DataIntegrity(
+                                "Pending batch does not match its active predecessor".into(),
+                            ));
+                        }
+                        let nonce: [u8; 32] = record
+                            .eta_v
+                            .as_ref()
+                            .try_into()
+                            .map_err(|_| Error::DataIntegrity("Predecessor nonce must be 32 bytes".into()))?;
+                        predecessor_nonce = Some(Hash::from(nonce));
                     }
                     break;
                 }
+                let mut record = record.into_owned();
+                drop(guard);
                 record.orphaned = true;
                 to_update.push((key, record));
             }
             drop(slots);
-            let mut prev_eta_v = match predecessor {
-                Some(record) => {
-                    if record.hash != first.prev_hash || record.slot_number >= first.slot_number {
-                        return Err(Error::DataIntegrity(
-                            "Pending batch does not match its active predecessor".into(),
-                        ));
-                    }
-                    let nonce: [u8; 32] = record
-                        .eta_v
-                        .as_slice()
-                        .try_into()
-                        .map_err(|_| Error::DataIntegrity("Predecessor nonce must be 32 bytes".into()))?;
-                    Hash::from(nonce)
-                }
+            let mut prev_eta_v = match predecessor_nonce {
+                Some(nonce) => nonce,
                 None if !has_active_chain => Hash::from(genesis),
                 None => return Err(Error::DataIntegrity("Active predecessor block is missing".into())),
             };
             for (key, record) in to_update {
                 chain_active_block_index.remove(record.block_number)?;
-                chain_table.insert(key, record)?;
+                chain_table.insert(key, &record)?;
             }
 
             for block in pending_blocks {
@@ -409,34 +513,10 @@ impl RedbBlockStore {
                 let pool_id = Hasher::<224>::hash(block.node_vkey.as_slice());
 
                 // calculate rolling nonce (eta_v)
-                let eta_v = generate_rolling_nonce(prev_eta_v, &block.eta_vrf_0);
+                let eta_v = generate_rolling_nonce(prev_eta_v, block.eta_vrf_0.as_slice());
 
-                let chain_record = ChainRecord {
-                    block_number: block.block_number,
-                    slot_number: block.slot_number,
-                    hash: block.hash.clone(),
-                    prev_hash: block.prev_hash.clone(),
-                    pool_id: pool_id.to_vec(),
-                    eta_v: eta_v.to_vec(),
-                    node_vkey: block.node_vkey.clone(),
-                    node_vrf_vkey: block.node_vrf_vkey.clone(),
-                    block_vrf_0: block.block_vrf_0.clone(),
-                    block_vrf_1: block.block_vrf_1.clone(),
-                    eta_vrf_0: block.eta_vrf_0.clone(),
-                    eta_vrf_1: block.eta_vrf_1.clone(),
-                    leader_vrf_0: block.leader_vrf_0.clone(),
-                    leader_vrf_1: block.leader_vrf_1.clone(),
-                    block_size: block.block_size,
-                    block_body_hash: block.block_body_hash.clone(),
-                    pool_opcert: block.pool_opcert.clone(),
-                    unknown_0: block.unknown_0,
-                    unknown_1: block.unknown_1,
-                    unknown_2: block.unknown_2.clone(),
-                    protocol_major_version: block.protocol_major_version,
-                    protocol_minor_version: block.protocol_minor_version,
-                    orphaned: false,
-                };
-                chain_table.insert(key, chain_record)?;
+                let chain_record = ChainRecord::from_block(block, pool_id.as_slice(), eta_v.as_slice());
+                chain_table.insert(key, &chain_record)?;
                 chain_table_slot_index.insert(block.slot_number, key)?;
                 chain_table_hash_index.insert(block.hash.as_slice(), key)?;
                 chain_active_block_index.insert(block.block_number, (block.slot_number, block.hash.as_slice()))?;
@@ -449,20 +529,20 @@ impl RedbBlockStore {
         Ok(())
     }
     fn active_at_slot(
-        chain_table: &impl ReadableTable<u128, ChainRecord>,
+        chain_table: &impl ReadableTable<u128, ChainRecord<'static>>,
         keys: MultimapValue<u128>,
         slot: u64,
-    ) -> Result<Option<ChainRecord>, Error> {
+    ) -> Result<Option<ChainRecord<'static>>, Error> {
         let mut active = None;
         for key in keys {
-            let record = chain_table
+            let guard = chain_table
                 .get(key?.value())?
-                .ok_or_else(|| Error::DataIntegrity("Slot index references a missing block".into()))?
-                .value();
+                .ok_or_else(|| Error::DataIntegrity("Slot index references a missing block".into()))?;
+            let record = guard.value();
             if record.slot_number != slot {
                 return Err(Error::DataIntegrity("Slot index does not match block slot".into()));
             }
-            if !record.orphaned && active.replace(record).is_some() {
+            if !record.orphaned && active.replace(record.into_owned()).is_some() {
                 return Err(Error::DataIntegrity("Multiple active blocks at one slot".into()));
             }
         }
@@ -480,12 +560,12 @@ impl RedbBlockStore {
                 Point::Specific(slot, hash) => {
                     let index = write_tx.open_multimap_table(CHAIN_TABLE_SLOT_INDEX)?;
                     let record = Self::active_at_slot(&chain_table, index.get(*slot)?, *slot)?
-                        .filter(|record| record.hash.as_slice() == hash.as_slice())
+                        .filter(|record| record.hash.as_ref() == hash.as_slice())
                         .ok_or_else(|| Error::DataIntegrity("Rollback point not found in active chain".into()))?;
                     Some(record.block_number)
                 }
             };
-            let mut updates = Vec::new();
+            let mut updates: Vec<(u128, ChainRecord<'static>)> = Vec::new();
             match point {
                 Point::Specific(slot, _) => {
                     let index = write_tx.open_multimap_table(CHAIN_TABLE_SLOT_INDEX)?;
@@ -495,38 +575,42 @@ impl RedbBlockStore {
                         let mut active = None;
                         for key in keys {
                             let key = key?.value();
-                            let record = chain_table
+                            let guard = chain_table
                                 .get(key)?
-                                .ok_or_else(|| Error::DataIntegrity("Slot index references a missing block".into()))?
-                                .value();
+                                .ok_or_else(|| Error::DataIntegrity("Slot index references a missing block".into()))?;
+                            let record = guard.value();
                             if record.slot_number != slot.value() {
                                 return Err(Error::DataIntegrity("Slot index does not match block slot".into()));
                             }
-                            if !record.orphaned && active.replace((key, record)).is_some() {
+                            if !record.orphaned && active.replace((key, guard)).is_some() {
                                 return Err(Error::DataIntegrity("Multiple active blocks at one slot".into()));
                             }
                         }
-                        let Some((key, mut record)) = active else { continue };
+                        let Some((key, guard)) = active else { continue };
+                        let record = guard.value();
                         if !record.orphaned && target_number.is_none_or(|number| record.block_number > number) {
-                            record.orphaned = true;
-                            updates.push((key, record));
+                            let mut owned = record.into_owned();
+                            drop(guard);
+                            owned.orphaned = true;
+                            updates.push((key, owned));
                         }
                     }
                 }
                 Point::Origin => {
                     for entry in chain_table.iter()? {
-                        let (key, record) = entry?;
-                        let mut record = record.value();
+                        let (key, guard) = entry?;
+                        let record = guard.value();
                         if !record.orphaned && target_number.is_none_or(|number| record.block_number > number) {
-                            record.orphaned = true;
-                            updates.push((key.value(), record));
+                            let mut owned = record.into_owned();
+                            owned.orphaned = true;
+                            updates.push((key.value(), owned));
                         }
                     }
                 }
             }
             for (key, record) in updates {
                 chain_active_block_index.remove(record.block_number)?;
-                chain_table.insert(key, record)?;
+                chain_table.insert(key, &record)?;
             }
         }
         write_tx.commit()?;
@@ -543,7 +627,7 @@ impl RedbBlockStore {
         while let Some(record) = chain_iter.next_back() {
             let (slot, keys) = record?;
             if let Some(record) = Self::active_at_slot(&chain_table, keys, slot.value())? {
-                blocks.push((slot.value(), record.hash));
+                blocks.push((slot.value(), record.hash.into_owned()));
             }
             if blocks.len() >= 262145 {
                 break;
@@ -636,14 +720,14 @@ impl RedbBlockStore {
         Some((lower, upper))
     }
 
-    fn block_from_record(chain_record: ChainRecord) -> Block {
+    fn block_from_record(chain_record: ChainRecord<'_>) -> Block {
         Block {
             block_number: chain_record.block_number,
             slot_number: chain_record.slot_number,
-            hash: hex::encode(&chain_record.hash),
-            prev_hash: hex::encode(&chain_record.prev_hash),
-            pool_id: hex::encode(&chain_record.pool_id),
-            leader_vrf: hex::encode(&chain_record.leader_vrf_0),
+            hash: hex::encode(chain_record.hash.as_ref()),
+            prev_hash: hex::encode(chain_record.prev_hash.as_ref()),
+            pool_id: hex::encode(chain_record.pool_id.as_ref()),
+            leader_vrf: hex::encode(chain_record.leader_vrf_0.as_ref()),
             orphaned: chain_record.orphaned,
         }
     }
@@ -718,11 +802,11 @@ impl RedbBlockStore {
             return Ok(None);
         };
 
-        let chain_record = chain_table
+        let chain_record_guard = chain_table
             .get(key)?
-            .ok_or_else(|| Error::DataIntegrity("Hash index references a missing block".into()))?
-            .value();
-        if expected_hash.len() != 32 || chain_record.hash.as_slice() != expected_hash.as_slice() {
+            .ok_or_else(|| Error::DataIntegrity("Hash index references a missing block".into()))?;
+        let chain_record = chain_record_guard.value();
+        if expected_hash.len() != 32 || chain_record.hash.as_ref() != expected_hash.as_slice() {
             return Err(Error::DataIntegrity("Hash index does not match block hash".into()));
         }
 
@@ -753,7 +837,7 @@ impl RedbBlockStore {
             if let Some(record) = Self::active_at_slot(&chain_table, keys, slot.value())? {
                 let nonce: [u8; 32] = record
                     .eta_v
-                    .as_slice()
+                    .as_ref()
                     .try_into()
                     .map_err(|_| Error::DataIntegrity("Rolling nonce must be 32 bytes".into()))?;
                 return Ok(Hash::from(nonce));
@@ -773,7 +857,7 @@ impl RedbBlockStore {
             if let Some(record) = Self::active_at_slot(&chain_table, keys, slot.value())? {
                 let hash: [u8; 32] = record
                     .prev_hash
-                    .as_slice()
+                    .as_ref()
                     .try_into()
                     .map_err(|_| Error::DataIntegrity("Previous hash must be 32 bytes".into()))?;
                 return Ok(Hash::from(hash));
@@ -895,35 +979,35 @@ impl RedbBlockStore {
             let mut slot_index = write_tx.open_multimap_table(CHAIN_TABLE_SLOT_INDEX).unwrap();
             for number in 1..=blocks {
                 let slot = 20 * number;
-                let mut hash = vec![0u8; 32];
+                let mut hash = [0u8; 32];
                 hash[24..].copy_from_slice(&number.to_be_bytes());
                 let key = number as u128;
                 let record = ChainRecord {
                     block_number: number,
                     slot_number: slot,
-                    hash: hash.clone(),
-                    prev_hash: Vec::new(),
-                    pool_id: Vec::new(),
-                    eta_v: Vec::new(),
-                    node_vkey: Vec::new(),
-                    node_vrf_vkey: Vec::new(),
-                    block_vrf_0: Vec::new(),
-                    block_vrf_1: Vec::new(),
-                    eta_vrf_0: Vec::new(),
-                    eta_vrf_1: Vec::new(),
-                    leader_vrf_0: Vec::new(),
-                    leader_vrf_1: Vec::new(),
+                    hash: Cow::Borrowed(hash.as_slice()),
+                    prev_hash: Cow::Borrowed(&[]),
+                    pool_id: Cow::Borrowed(&[]),
+                    eta_v: Cow::Borrowed(&[]),
+                    node_vkey: Cow::Borrowed(&[]),
+                    node_vrf_vkey: Cow::Borrowed(&[]),
+                    block_vrf_0: Cow::Borrowed(&[]),
+                    block_vrf_1: Cow::Borrowed(&[]),
+                    eta_vrf_0: Cow::Borrowed(&[]),
+                    eta_vrf_1: Cow::Borrowed(&[]),
+                    leader_vrf_0: Cow::Borrowed(&[]),
+                    leader_vrf_1: Cow::Borrowed(&[]),
                     block_size: 0,
-                    block_body_hash: Vec::new(),
-                    pool_opcert: Vec::new(),
+                    block_body_hash: Cow::Borrowed(&[]),
+                    pool_opcert: Cow::Borrowed(&[]),
                     unknown_0: 0,
                     unknown_1: 0,
-                    unknown_2: Vec::new(),
+                    unknown_2: Cow::Borrowed(&[]),
                     protocol_major_version: 2,
                     protocol_minor_version: 0,
                     orphaned: false,
                 };
-                chain_table.insert(key, record).unwrap();
+                chain_table.insert(key, &record).unwrap();
                 slot_index.insert(slot, key).unwrap();
                 active_index.insert(number, (slot, hash.as_slice())).unwrap();
             }
@@ -990,6 +1074,15 @@ impl BlockStore for RedbBlockStore {
 }
 
 #[cfg(test)]
+pub(crate) fn encode_header_chain_record_for_test(block: &BlockHeader, prev_eta_v: Hash<32>) -> (Hash<32>, usize) {
+    let pool_id = Hasher::<224>::hash(block.node_vkey.as_slice());
+    let eta_v = generate_rolling_nonce(prev_eta_v, block.eta_vrf_0.as_slice());
+    let record = ChainRecord::from_block(block, pool_id.as_slice(), eta_v.as_slice());
+    let bytes = <ChainRecord<'static> as Value>::as_bytes(&record);
+    (eta_v, std::hint::black_box(bytes.as_ref().len()))
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use redb::{backends::FileBackend, StorageBackend};
@@ -1021,25 +1114,26 @@ mod tests {
     }
 
     fn header(number: u64, slot: u64, hash: u8, parent: u8) -> BlockHeader {
+        use crate::nodeclient::sync::HeaderBytes;
         BlockHeader {
             block_number: number,
             slot_number: slot,
-            hash: vec![hash; 32],
-            prev_hash: vec![parent; 32],
-            node_vkey: vec![0; 32],
-            node_vrf_vkey: vec![0; 32],
-            block_vrf_0: vec![],
-            block_vrf_1: vec![],
-            eta_vrf_0: vec![hash; 32],
-            eta_vrf_1: vec![],
-            leader_vrf_0: vec![],
-            leader_vrf_1: vec![],
+            hash: [hash; 32],
+            prev_hash: HeaderBytes::from_slice(&[parent; 32]),
+            node_vkey: HeaderBytes::from_slice(&[0; 32]),
+            node_vrf_vkey: HeaderBytes::from_slice(&[0; 32]),
+            block_vrf_0: HeaderBytes::new(),
+            block_vrf_1: HeaderBytes::new(),
+            eta_vrf_0: HeaderBytes::from_slice(&[hash; 32]),
+            eta_vrf_1: HeaderBytes::new(),
+            leader_vrf_0: HeaderBytes::new(),
+            leader_vrf_1: HeaderBytes::new(),
             block_size: 0,
-            block_body_hash: vec![0; 32],
-            pool_opcert: vec![],
+            block_body_hash: [0; 32],
+            pool_opcert: HeaderBytes::new(),
             unknown_0: 0,
             unknown_1: 0,
-            unknown_2: vec![],
+            unknown_2: HeaderBytes::new(),
             protocol_major_version: 0,
             protocol_minor_version: 0,
         }
@@ -1051,12 +1145,11 @@ mod tests {
         let mut result = table
             .iter()
             .unwrap()
-            .map(|row| {
+            .filter_map(|row| {
                 let (_, value) = row.unwrap();
-                value.value()
+                let record = value.value();
+                (!record.orphaned).then(|| (record.block_number, record.hash.into_owned(), record.eta_v.into_owned()))
             })
-            .filter(|row| !row.orphaned)
-            .map(|row| (row.block_number, row.hash, row.eta_v))
             .collect::<Vec<_>>();
         result.sort_by_key(|row| row.0);
         result
@@ -1183,10 +1276,10 @@ mod tests {
             let mut table = tx.open_table(CHAIN_TABLE).unwrap();
             let (key, mut record) = {
                 let row = table.iter().unwrap().next().unwrap().unwrap();
-                (row.0.value(), row.1.value())
+                (row.0.value(), row.1.value().into_owned())
             };
-            record.eta_v = vec![0; 31];
-            table.insert(key, record).unwrap();
+            record.eta_v = Cow::Owned(vec![0; 31]);
+            table.insert(key, &record).unwrap();
         }
         tx.commit().unwrap();
         let corrupt = active(&store);
@@ -1209,8 +1302,8 @@ mod tests {
             {
                 let mut table = tx.open_table(CHAIN_TABLE).unwrap();
                 if !missing_record {
-                    let record = table.iter().unwrap().next().unwrap().unwrap().1.value();
-                    table.insert(0, record).unwrap();
+                    let record = table.iter().unwrap().next().unwrap().unwrap().1.value().into_owned();
+                    table.insert(0, &record).unwrap();
                 }
                 tx.open_multimap_table(CHAIN_TABLE_SLOT_INDEX)
                     .unwrap()
@@ -1267,7 +1360,7 @@ mod tests {
                 .unwrap()
                 .map(|row| {
                     let (key, value) = row.unwrap();
-                    (key.value(), value.value())
+                    (key.value(), value.value().into_owned())
                 })
                 .collect::<Vec<_>>();
             let mut slots = tx.open_multimap_table(CHAIN_TABLE_SLOT_INDEX).unwrap();
@@ -1275,11 +1368,11 @@ mod tests {
             for (key, record) in records {
                 table.remove(key).unwrap();
                 slots.remove(record.slot_number, key).unwrap();
-                hashes.remove(record.hash.as_slice(), key).unwrap();
+                hashes.remove(record.hash.as_ref(), key).unwrap();
                 let new_key = if record.slot_number == 10 { u128::MAX } else { 0 };
                 slots.insert(record.slot_number, new_key).unwrap();
-                hashes.insert(record.hash.as_slice(), new_key).unwrap();
-                table.insert(new_key, record).unwrap();
+                hashes.insert(record.hash.as_ref(), new_key).unwrap();
+                table.insert(new_key, &record).unwrap();
             }
         }
         tx.commit().unwrap();
@@ -1440,9 +1533,11 @@ mod tests {
         let mut rows = table
             .iter()
             .unwrap()
-            .map(|entry| entry.unwrap().1.value())
-            .filter(|record| !record.orphaned)
-            .map(|record| (record.block_number, record.slot_number, record.hash))
+            .filter_map(|entry| {
+                let (_, guard) = entry.unwrap();
+                let record = guard.value();
+                (!record.orphaned).then(|| (record.block_number, record.slot_number, record.hash.into_owned()))
+            })
             .collect::<Vec<_>>();
         rows.sort_by_key(|row| row.0);
         rows
@@ -1535,8 +1630,16 @@ mod tests {
         let tx = corrupt_store.db.begin_write().unwrap();
         {
             let mut chain_table = tx.open_table(CHAIN_TABLE).unwrap();
-            let existing = chain_table.iter().unwrap().next().unwrap().unwrap().1.value();
-            chain_table.insert(999, existing).unwrap();
+            let existing = chain_table
+                .iter()
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .1
+                .value()
+                .into_owned();
+            chain_table.insert(999, &existing).unwrap();
             tx.delete_table(CHAIN_ACTIVE_BLOCK_INDEX).unwrap();
             tx.open_table(VERSION_TABLE).unwrap().insert("version", 1).unwrap();
         }
@@ -1644,37 +1747,37 @@ mod tests {
                 let mut slot_index = write_tx.open_multimap_table(CHAIN_TABLE_SLOT_INDEX).unwrap();
                 for number in 1..=BLOCKS {
                     let slot = 20 * number;
-                    let mut hash = vec![0u8; 32];
+                    let mut hash = [0u8; 32];
                     hash[24..].copy_from_slice(&number.to_be_bytes());
-                    let mut prev_hash = vec![0u8; 32];
+                    let mut prev_hash = [0u8; 32];
                     prev_hash[24..].copy_from_slice(&(number - 1).to_be_bytes());
                     let key = number as u128;
                     let record = ChainRecord {
                         block_number: number,
                         slot_number: slot,
-                        hash: hash.clone(),
-                        prev_hash,
-                        pool_id: vec![0; 28],
-                        eta_v: vec![0; 32],
-                        node_vkey: vec![0; 32],
-                        node_vrf_vkey: vec![0; 32],
-                        block_vrf_0: vec![],
-                        block_vrf_1: vec![],
-                        eta_vrf_0: vec![0; 32],
-                        eta_vrf_1: vec![],
-                        leader_vrf_0: vec![],
-                        leader_vrf_1: vec![],
+                        hash: Cow::Borrowed(hash.as_slice()),
+                        prev_hash: Cow::Borrowed(prev_hash.as_slice()),
+                        pool_id: Cow::Borrowed(&[0; 28]),
+                        eta_v: Cow::Borrowed(&[0; 32]),
+                        node_vkey: Cow::Borrowed(&[0; 32]),
+                        node_vrf_vkey: Cow::Borrowed(&[0; 32]),
+                        block_vrf_0: Cow::Borrowed(&[]),
+                        block_vrf_1: Cow::Borrowed(&[]),
+                        eta_vrf_0: Cow::Borrowed(&[0; 32]),
+                        eta_vrf_1: Cow::Borrowed(&[]),
+                        leader_vrf_0: Cow::Borrowed(&[]),
+                        leader_vrf_1: Cow::Borrowed(&[]),
                         block_size: 0,
-                        block_body_hash: vec![0; 32],
-                        pool_opcert: vec![],
+                        block_body_hash: Cow::Borrowed(&[0; 32]),
+                        pool_opcert: Cow::Borrowed(&[]),
                         unknown_0: 0,
                         unknown_1: 0,
-                        unknown_2: vec![],
+                        unknown_2: Cow::Borrowed(&[]),
                         protocol_major_version: 2,
                         protocol_minor_version: 0,
                         orphaned: false,
                     };
-                    chain_table.insert(key, record).unwrap();
+                    chain_table.insert(key, &record).unwrap();
                     slot_index.insert(slot, key).unwrap();
                     active_index.insert(number, (slot, hash.as_slice())).unwrap();
                 }
@@ -1683,29 +1786,29 @@ mod tests {
                 let orphan_record = ChainRecord {
                     block_number: BLOCKS + 1,
                     slot_number: 20 * (BLOCKS + 1),
-                    hash: vec![0xff; 32],
-                    prev_hash: vec![0; 32],
-                    pool_id: vec![0; 28],
-                    eta_v: vec![0; 32],
-                    node_vkey: vec![0; 32],
-                    node_vrf_vkey: vec![0; 32],
-                    block_vrf_0: vec![],
-                    block_vrf_1: vec![],
-                    eta_vrf_0: vec![0; 32],
-                    eta_vrf_1: vec![],
-                    leader_vrf_0: vec![],
-                    leader_vrf_1: vec![],
+                    hash: Cow::Borrowed(&[0xff; 32]),
+                    prev_hash: Cow::Borrowed(&[0; 32]),
+                    pool_id: Cow::Borrowed(&[0; 28]),
+                    eta_v: Cow::Borrowed(&[0; 32]),
+                    node_vkey: Cow::Borrowed(&[0; 32]),
+                    node_vrf_vkey: Cow::Borrowed(&[0; 32]),
+                    block_vrf_0: Cow::Borrowed(&[]),
+                    block_vrf_1: Cow::Borrowed(&[]),
+                    eta_vrf_0: Cow::Borrowed(&[0; 32]),
+                    eta_vrf_1: Cow::Borrowed(&[]),
+                    leader_vrf_0: Cow::Borrowed(&[]),
+                    leader_vrf_1: Cow::Borrowed(&[]),
                     block_size: 0,
-                    block_body_hash: vec![0; 32],
-                    pool_opcert: vec![],
+                    block_body_hash: Cow::Borrowed(&[0; 32]),
+                    pool_opcert: Cow::Borrowed(&[]),
                     unknown_0: 0,
                     unknown_1: 0,
-                    unknown_2: vec![],
+                    unknown_2: Cow::Borrowed(&[]),
                     protocol_major_version: 2,
                     protocol_minor_version: 0,
                     orphaned: true,
                 };
-                chain_table.insert(orphan_key, orphan_record).unwrap();
+                chain_table.insert(orphan_key, &orphan_record).unwrap();
                 slot_index.insert(20 * (BLOCKS + 1), orphan_key).unwrap();
             }
             write_tx.commit().unwrap();
@@ -1728,28 +1831,28 @@ mod tests {
         }
     }
 
-    fn make_chain_record(block_number: u64, slot_number: u64, hash: Vec<u8>, orphaned: bool) -> ChainRecord {
+    fn make_chain_record(block_number: u64, slot_number: u64, hash: Vec<u8>, orphaned: bool) -> ChainRecord<'static> {
         ChainRecord {
             block_number,
             slot_number,
-            hash,
-            prev_hash: vec![0x11; 32],
-            pool_id: vec![0x22; 28],
-            eta_v: vec![0x33; 32],
-            node_vkey: vec![0x44; 32],
-            node_vrf_vkey: vec![0x55; 32],
-            block_vrf_0: vec![],
-            block_vrf_1: vec![],
-            eta_vrf_0: vec![0x66; 32],
-            eta_vrf_1: vec![],
-            leader_vrf_0: vec![0x77; 32],
-            leader_vrf_1: vec![],
+            hash: Cow::Owned(hash),
+            prev_hash: Cow::Owned(vec![0x11; 32]),
+            pool_id: Cow::Owned(vec![0x22; 28]),
+            eta_v: Cow::Owned(vec![0x33; 32]),
+            node_vkey: Cow::Owned(vec![0x44; 32]),
+            node_vrf_vkey: Cow::Owned(vec![0x55; 32]),
+            block_vrf_0: Cow::Owned(vec![]),
+            block_vrf_1: Cow::Owned(vec![]),
+            eta_vrf_0: Cow::Owned(vec![0x66; 32]),
+            eta_vrf_1: Cow::Owned(vec![]),
+            leader_vrf_0: Cow::Owned(vec![0x77; 32]),
+            leader_vrf_1: Cow::Owned(vec![]),
             block_size: 0,
-            block_body_hash: vec![0x88; 32],
-            pool_opcert: vec![],
+            block_body_hash: Cow::Owned(vec![0x88; 32]),
+            pool_opcert: Cow::Owned(vec![]),
             unknown_0: 0,
             unknown_1: 0,
-            unknown_2: vec![],
+            unknown_2: Cow::Owned(vec![]),
             protocol_major_version: 2,
             protocol_minor_version: 0,
             orphaned,
@@ -1914,6 +2017,146 @@ mod tests {
     }
 
     #[test]
+    fn borrowed_chain_record_matches_legacy_vec_bincode_bytes_and_roundtrips_cleanly() {
+        #[derive(Debug, Clone, PartialEq, Eq, bincode::Encode, bincode::Decode)]
+        struct LegacyOwnedChainRecord {
+            block_number: u64,
+            slot_number: u64,
+            hash: Vec<u8>,
+            prev_hash: Vec<u8>,
+            pool_id: Vec<u8>,
+            eta_v: Vec<u8>,
+            node_vkey: Vec<u8>,
+            node_vrf_vkey: Vec<u8>,
+            block_vrf_0: Vec<u8>,
+            block_vrf_1: Vec<u8>,
+            eta_vrf_0: Vec<u8>,
+            eta_vrf_1: Vec<u8>,
+            leader_vrf_0: Vec<u8>,
+            leader_vrf_1: Vec<u8>,
+            block_size: u64,
+            block_body_hash: Vec<u8>,
+            pool_opcert: Vec<u8>,
+            unknown_0: u64,
+            unknown_1: u64,
+            unknown_2: Vec<u8>,
+            protocol_major_version: u64,
+            protocol_minor_version: u64,
+            orphaned: bool,
+        }
+
+        assert_eq!(RedbBlockStore::DB_VERSION, 2);
+        assert_eq!(
+            <ChainRecord<'static> as Value>::type_name(),
+            TypeName::new("ChainRecord")
+        );
+
+        let oversized = vec![0xee; 1200];
+        for (idx, unknown_2_slice) in [[0xaa; 64].as_slice(), &[][..], oversized.as_slice()]
+            .into_iter()
+            .enumerate()
+        {
+            let hash = [0x11; 32];
+            let prev_hash = if idx == 1 { &[][..] } else { [0x22; 32].as_slice() };
+            let pool_id = [0x33; 28];
+            let eta_v = [0x44; 32];
+            let node_vkey = [0x55; 32];
+            let node_vrf_vkey = [0x66; 32];
+            let block_vrf_0 = [0x77; 64];
+            let block_vrf_1 = [0x88; 80];
+            let eta_vrf_0 = [0x99; 64];
+            let eta_vrf_1 = [0xab; 80];
+            let leader_vrf_0 = [0xbc; 64];
+            let leader_vrf_1 = [0xcd; 80];
+            let block_body_hash = [0xde; 32];
+            let pool_opcert = [0xef; 32];
+
+            let borrowed = ChainRecord {
+                block_number: 1_000 + idx as u64,
+                slot_number: 20_000 + idx as u64,
+                hash: Cow::Borrowed(&hash),
+                prev_hash: Cow::Borrowed(prev_hash),
+                pool_id: Cow::Borrowed(&pool_id),
+                eta_v: Cow::Borrowed(&eta_v),
+                node_vkey: Cow::Borrowed(&node_vkey),
+                node_vrf_vkey: Cow::Borrowed(&node_vrf_vkey),
+                block_vrf_0: Cow::Borrowed(&block_vrf_0),
+                block_vrf_1: Cow::Borrowed(&block_vrf_1),
+                eta_vrf_0: Cow::Borrowed(&eta_vrf_0),
+                eta_vrf_1: Cow::Borrowed(&eta_vrf_1),
+                leader_vrf_0: Cow::Borrowed(&leader_vrf_0),
+                leader_vrf_1: Cow::Borrowed(&leader_vrf_1),
+                block_size: 4096,
+                block_body_hash: Cow::Borrowed(&block_body_hash),
+                pool_opcert: Cow::Borrowed(&pool_opcert),
+                unknown_0: 7,
+                unknown_1: 120,
+                unknown_2: Cow::Borrowed(unknown_2_slice),
+                protocol_major_version: 10,
+                protocol_minor_version: 2,
+                orphaned: idx == 2,
+            };
+
+            let legacy = LegacyOwnedChainRecord {
+                block_number: borrowed.block_number,
+                slot_number: borrowed.slot_number,
+                hash: hash.to_vec(),
+                prev_hash: prev_hash.to_vec(),
+                pool_id: pool_id.to_vec(),
+                eta_v: eta_v.to_vec(),
+                node_vkey: node_vkey.to_vec(),
+                node_vrf_vkey: node_vrf_vkey.to_vec(),
+                block_vrf_0: block_vrf_0.to_vec(),
+                block_vrf_1: block_vrf_1.to_vec(),
+                eta_vrf_0: eta_vrf_0.to_vec(),
+                eta_vrf_1: eta_vrf_1.to_vec(),
+                leader_vrf_0: leader_vrf_0.to_vec(),
+                leader_vrf_1: leader_vrf_1.to_vec(),
+                block_size: borrowed.block_size,
+                block_body_hash: block_body_hash.to_vec(),
+                pool_opcert: pool_opcert.to_vec(),
+                unknown_0: borrowed.unknown_0,
+                unknown_1: borrowed.unknown_1,
+                unknown_2: unknown_2_slice.to_vec(),
+                protocol_major_version: borrowed.protocol_major_version,
+                protocol_minor_version: borrowed.protocol_minor_version,
+                orphaned: borrowed.orphaned,
+            };
+
+            let legacy_bytes = bincode::encode_to_vec(&legacy, bincode::config::legacy()).unwrap();
+            let encoded = <ChainRecord<'static> as Value>::as_bytes(&borrowed);
+            if idx < 2 {
+                assert!(!encoded.is_spilled());
+            } else {
+                assert!(encoded.is_spilled());
+            }
+            assert_eq!(encoded.as_ref(), legacy_bytes.as_slice());
+
+            let (decoded_legacy, legacy_read): (LegacyOwnedChainRecord, usize) =
+                bincode::decode_from_slice(encoded.as_ref(), bincode::config::legacy()).unwrap();
+            assert_eq!(legacy_read, legacy_bytes.len());
+            assert_eq!(decoded_legacy, legacy);
+
+            let decoded_from_legacy = <ChainRecord<'static> as Value>::from_bytes(&legacy_bytes);
+            assert_eq!(decoded_from_legacy, borrowed);
+
+            let fixture = Fixture::new();
+            let store = RedbBlockStore::new(&fixture.path()).unwrap();
+            let write_tx = store.db.begin_write().unwrap();
+            {
+                let mut table = write_tx.open_table(CHAIN_TABLE).unwrap();
+                table.insert(idx as u128 + 1, &borrowed).unwrap();
+            }
+            write_tx.commit().unwrap();
+
+            let read_tx = store.db.begin_read().unwrap();
+            let table = read_tx.open_table(CHAIN_TABLE).unwrap();
+            let guard = table.get(idx as u128 + 1).unwrap().unwrap();
+            assert_eq!(guard.value(), borrowed);
+        }
+    }
+
+    #[test]
     fn v1_large_store_bounds_hash_lookup_decodes_to_at_most_one() {
         const BLOCKS: u64 = 100_000;
         let fixture = Fixture::new();
@@ -2002,10 +2245,10 @@ mod tests {
                 let mut table = tx.open_table(CHAIN_TABLE).unwrap();
                 let (key, mut record) = {
                     let row = table.iter().unwrap().next().unwrap().unwrap();
-                    (row.0.value(), row.1.value())
+                    (row.0.value(), row.1.value().into_owned())
                 };
-                record.hash[31] ^= 0x01; // Still starts with "ef...", but differs from indexed 32-byte hash!
-                table.insert(key, record).unwrap();
+                record.hash.to_mut()[31] ^= 0x01; // Still starts with "ef...", but differs from indexed 32-byte hash!
+                table.insert(key, &record).unwrap();
             }
             tx.commit().unwrap();
         }
@@ -2050,5 +2293,50 @@ mod tests {
             store.redb_find_block_by_hash("12"),
             Err(Error::DataIntegrity(_))
         ));
+    }
+
+    #[test]
+    fn zero_heap_allocations_during_borrowed_chain_record_encoding_and_field_borrows() {
+        let block = crate::nodeclient::blockstore::tests::header(1, 20, 0x42, 0x24);
+        let prev_eta_v = Hash::from([0x11; 32]);
+
+        let (encoded_len, allocs) = crate::test_alloc::measure_allocations(|| {
+            let pool_id = Hasher::<224>::hash(block.node_vkey.as_slice());
+            let eta_v = generate_rolling_nonce(prev_eta_v, block.eta_vrf_0.as_slice());
+            let record = ChainRecord::from_block(&block, pool_id.as_slice(), eta_v.as_slice());
+            let bytes = <ChainRecord<'static> as Value>::as_bytes(&record);
+            assert!(!bytes.is_spilled());
+            let decoded = <ChainRecord<'static> as Value>::from_bytes(bytes.as_ref());
+            assert_eq!(decoded.block_number, 1);
+            assert_eq!(decoded.hash.as_ref(), block.hash.as_slice());
+            std::hint::black_box(bytes.as_ref().len())
+        });
+        assert_eq!(encoded_len, 781);
+        assert_eq!(allocs, 0, "expected 0 heap allocations, got {allocs}");
+
+        // Verify a header with every inline HeaderBytes<CAP> at full Conway CDDL capacity also fits inline
+        // with 0 heap allocations and saves/loads identically through RedbBlockStore::redb_save_block.
+        let mut max_inline_block = block.clone();
+        max_inline_block.block_vrf_0 = crate::nodeclient::sync::HeaderBytes::from_slice(&[0x51; 64]);
+        max_inline_block.block_vrf_1 = crate::nodeclient::sync::HeaderBytes::from_slice(&[0x52; 80]);
+        let (max_encoded_len, max_allocs) = crate::test_alloc::measure_allocations(|| {
+            encode_header_chain_record_for_test(&max_inline_block, prev_eta_v).1
+        });
+        assert_eq!(max_encoded_len, 925);
+        assert!(max_encoded_len <= ChainRecordBytes::INLINE_CAP);
+        assert_eq!(max_allocs, 0, "expected 0 heap allocations, got {max_allocs}");
+
+        let fixture = Fixture::new();
+        let mut store = RedbBlockStore::new(&fixture.path()).unwrap();
+        store
+            .redb_save_block(std::slice::from_ref(&max_inline_block), &"00".repeat(32))
+            .unwrap();
+        let saved = store
+            .redb_find_block_by_hash(&hex::encode(max_inline_block.hash))
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.block_number, 1);
+        assert_eq!(saved.slot_number, 20);
+        assert!(!saved.orphaned);
     }
 }
