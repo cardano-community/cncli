@@ -1109,3 +1109,152 @@ async fn cli_version_host_short_flag_and_env_contracts() {
     assert!(!sendslots_help_text.contains("OVERRIDE_TIME"));
     assert!(!sendslots_help_text.contains("secret-override-timestamp"));
 }
+
+#[tokio::test]
+async fn pool_stake_cli_preserves_flags_and_validates_name_before_connect() {
+    let help_out = run(&["pool-stake", "--help"]).await;
+    assert!(help_out.status.success());
+    let help_text = String::from_utf8(help_out.stdout).unwrap();
+    for flag in [
+        "--socket-path",
+        "--network-magic",
+        "--name",
+        "--network-id",
+        "--output-file",
+    ] {
+        assert!(help_text.contains(flag), "missing {flag} in help={help_text}");
+    }
+
+    let invalid = error(
+        &run(&[
+            "pool-stake",
+            "--socket-path",
+            "/nonexistent/cncli-pool-stake.socket",
+            "--network-magic",
+            "2",
+            "--name",
+            "invalid",
+            "--network-id",
+            "0",
+            "--output-file",
+            "unused.csv",
+        ])
+        .await,
+    );
+    assert!(
+        invalid["errorMessage"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Unknown snapshot name: invalid"),
+        "body={invalid}"
+    );
+
+    #[cfg(unix)]
+    {
+        use pallas_network::facades::NodeServer;
+        use pallas_network::miniprotocols::localstate::queries_v16::primitives::Bytes;
+        use pallas_network::miniprotocols::localstate::queries_v16::{
+            BlockQuery, HardForkQuery, LedgerQuery, Request, StakeSnapshots, Stakes,
+        };
+        use pallas_network::miniprotocols::localstate::ClientQueryRequest;
+        use pallas_network::miniprotocols::localtxsubmission::SMaybe;
+        use tokio::net::UnixListener;
+
+        let sock_dir = std::env::temp_dir().join(format!("co-{:x}", uuid::Uuid::now_v7().as_u128()));
+        fs::create_dir(&sock_dir).unwrap();
+        let socket = sock_dir.join("s");
+        let output_csv = sock_dir.join("set.csv");
+        let listener = UnixListener::bind(&socket).unwrap();
+
+        let child = Process::spawn(cli().args([
+            "pool-stake",
+            "--socket-path",
+            socket.to_str().unwrap(),
+            "--network-magic",
+            &MAINNET_MAGIC.to_string(),
+            "--name",
+            "set",
+            "--network-id",
+            "0",
+            "--output-file",
+            output_csv.to_str().unwrap(),
+        ]));
+
+        let mut server = bounded(NodeServer::accept_with_timeout(
+            &listener,
+            MAINNET_MAGIC,
+            DEFAULT_HANDSHAKE_TIMEOUT,
+        ))
+        .await
+        .unwrap();
+        let acquire = bounded(server.statequery().recv_while_idle()).await.unwrap().unwrap();
+        assert!(acquire.0.is_none());
+        bounded(server.statequery().send_acquired()).await.unwrap();
+
+        match bounded(server.statequery().recv_while_acquired()).await.unwrap() {
+            ClientQueryRequest::Query(cbor) => {
+                let req: Request = cbor.into_decode().unwrap();
+                assert_eq!(
+                    req,
+                    Request::LedgerQuery(LedgerQuery::HardForkQuery(HardForkQuery::GetCurrentEra))
+                );
+            }
+            other => panic!("expected GetCurrentEra, got {other:?}"),
+        }
+        bounded(server.statequery().send_result(minicbor::to_vec(6u16).unwrap().into()))
+            .await
+            .unwrap();
+
+        match bounded(server.statequery().recv_while_acquired()).await.unwrap() {
+            ClientQueryRequest::Query(cbor) => {
+                let req: Request = cbor.into_decode().unwrap();
+                assert_eq!(
+                    req,
+                    Request::LedgerQuery(LedgerQuery::BlockQuery(6, BlockQuery::GetStakeSnapshots(SMaybe::None),))
+                );
+            }
+            other => panic!("expected GetStakeSnapshots, got {other:?}"),
+        }
+
+        let snapshots = StakeSnapshots {
+            stake_snapshots: vec![
+                (
+                    Bytes::from(vec![0x01; 28]),
+                    Stakes {
+                        snapshot_mark_pool: 500,
+                        snapshot_set_pool: 0,
+                        snapshot_go_pool: 0,
+                    },
+                ),
+                (
+                    Bytes::from(vec![0x02; 28]),
+                    Stakes {
+                        snapshot_mark_pool: 0,
+                        snapshot_set_pool: 420,
+                        snapshot_go_pool: 0,
+                    },
+                ),
+            ]
+            .into(),
+            snapshot_stake_mark_total: 500,
+            snapshot_stake_set_total: 420,
+            snapshot_stake_go_total: 0,
+        };
+        let payload = minicbor::to_vec(&(snapshots,)).unwrap();
+        bounded(server.statequery().send_result(payload.into())).await.unwrap();
+        assert!(matches!(
+            bounded(server.statequery().recv_while_acquired()).await.unwrap(),
+            ClientQueryRequest::Release
+        ));
+        assert!(bounded(server.statequery().recv_while_idle()).await.unwrap().is_none());
+        server.abort().await;
+
+        let out = child.output().await;
+        assert!(out.status.success(), "stderr={}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(
+            fs::read_to_string(&output_csv).unwrap(),
+            format!("{},420,420,\n", "02".repeat(28))
+        );
+        let _ = fs::remove_dir_all(&sock_dir);
+    }
+}
