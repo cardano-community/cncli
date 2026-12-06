@@ -30,7 +30,7 @@ pub struct SqLiteBlockStore {
 }
 
 impl SqLiteBlockStore {
-    const DB_VERSION: i64 = 6;
+    const DB_VERSION: i64 = 7;
     const TIP_INTERSECT_BLOCK_SQL: &'static str =
         "SELECT block_number, slot_number, hash FROM chain WHERE orphaned = 0 ORDER BY block_number DESC LIMIT 1";
     const ANCESTOR_INTERSECT_BLOCKS_SQL: &'static str = "\
@@ -41,8 +41,8 @@ impl SqLiteBlockStore {
         ORDER BY block_number DESC";
     const EMPTY_HASH_PREFIX_SQL: &'static str = "\
         SELECT block_number, slot_number, hash, prev_hash, pool_id, leader_vrf_0, orphaned \
-        FROM chain INDEXED BY idx_chain_orphaned \
-        ORDER BY orphaned ASC, id ASC \
+        FROM chain INDEXED BY idx_chain_orphaned_slot_number \
+        ORDER BY orphaned ASC, slot_number ASC, id ASC \
         LIMIT 1";
     const EXACT_HASH_SQL: &'static str = "\
         SELECT block_number, slot_number, hash, prev_hash, pool_id, leader_vrf_0, orphaned \
@@ -149,16 +149,7 @@ impl SqLiteBlockStore {
                     )",
                     [],
                 )?;
-                tx.execute(
-                    "CREATE INDEX IF NOT EXISTS idx_chain_slot_number ON chain(slot_number)",
-                    [],
-                )?;
-                tx.execute("CREATE INDEX IF NOT EXISTS idx_chain_orphaned ON chain(orphaned)", [])?;
                 tx.execute("CREATE INDEX IF NOT EXISTS idx_chain_hash ON chain(hash)", [])?;
-                tx.execute(
-                    "CREATE INDEX IF NOT EXISTS idx_chain_block_number ON chain(block_number)",
-                    [],
-                )?;
             }
 
             // Upgrade their database to version 2
@@ -180,13 +171,12 @@ impl SqLiteBlockStore {
 
             if version < 3 {
                 info!("Upgrade database to version 3...");
-                tx.execute("CREATE INDEX IF NOT EXISTS idx_chain_node_vkey ON chain(node_vkey)", [])?;
                 tx.execute("ALTER TABLE chain ADD COLUMN pool_id TEXT NOT NULL DEFAULT ''", [])?;
-                tx.execute("CREATE INDEX IF NOT EXISTS idx_chain_pool_id ON chain(pool_id)", [])?;
 
                 let count: i64 = tx.query_row("SELECT COUNT(DISTINCT node_vkey) from chain", [], |row| row.get(0))?;
 
                 if count > 0 {
+                    tx.execute("CREATE INDEX IF NOT EXISTS idx_chain_node_vkey ON chain(node_vkey)", [])?;
                     let mut stmt = tx.prepare("SELECT DISTINCT node_vkey FROM chain")?;
                     let vkeys = stmt.query_map([], |row| row.get::<_, String>(0))?;
 
@@ -226,10 +216,6 @@ impl SqLiteBlockStore {
                     "CREATE INDEX IF NOT EXISTS idx_chain_orphaned_slot_number ON chain(orphaned, slot_number)",
                     [],
                 )?;
-                tx.execute(
-                    "CREATE INDEX IF NOT EXISTS idx_chain_orphaned_block_number ON chain(orphaned, block_number)",
-                    [],
-                )?;
             }
 
             if version < 6 {
@@ -241,6 +227,19 @@ impl SqLiteBlockStore {
                     [],
                 )?;
                 info!("Upgrade database to version 6 complete.");
+            }
+
+            if version < 7 {
+                info!("Upgrade database to version 7 (dropping redundant chain indexes)...");
+                tx.execute("DROP INDEX IF EXISTS idx_chain_slot_number", [])?;
+                tx.execute("DROP INDEX IF EXISTS idx_chain_orphaned", [])?;
+                tx.execute("DROP INDEX IF EXISTS idx_chain_block_number", [])?;
+                tx.execute("DROP INDEX IF EXISTS idx_chain_node_vkey", [])?;
+                tx.execute("DROP INDEX IF EXISTS idx_chain_pool_id", [])?;
+                tx.execute("DROP INDEX IF EXISTS idx_chain_orphaned_block_number", [])?;
+                tx.execute("DROP INDEX IF EXISTS idx_chain_orphaned_slot_number_681", [])?;
+                tx.execute("DROP INDEX IF EXISTS idx_chain_orphaned_block_number_681", [])?;
+                info!("Upgrade database to version 7 complete.");
             }
 
             // Write metadata only after initialization or an upgrade succeeds.
@@ -764,9 +763,14 @@ mod tests {
             store
                 .db
                 .execute_batch(
-                    "DROP INDEX idx_chain_orphaned_slot_number;
-                     DROP INDEX idx_chain_orphaned_block_number;
-                     DROP INDEX idx_chain_active_intersect;
+                    "CREATE INDEX idx_chain_slot_number ON chain(slot_number);
+                     CREATE INDEX idx_chain_orphaned ON chain(orphaned);
+                     CREATE INDEX idx_chain_block_number ON chain(block_number);
+                     CREATE INDEX idx_chain_node_vkey ON chain(node_vkey);
+                     CREATE INDEX idx_chain_pool_id ON chain(pool_id);
+                     DROP INDEX IF EXISTS idx_chain_orphaned_slot_number;
+                     DROP INDEX IF EXISTS idx_chain_orphaned_block_number;
+                     DROP INDEX IF EXISTS idx_chain_active_intersect;
                      UPDATE db_version SET version = 4;",
                 )
                 .unwrap();
@@ -778,8 +782,31 @@ mod tests {
             store
                 .db
                 .execute_batch(
-                    "DROP INDEX idx_chain_active_intersect;
+                    "CREATE INDEX idx_chain_slot_number ON chain(slot_number);
+                     CREATE INDEX idx_chain_orphaned ON chain(orphaned);
+                     CREATE INDEX idx_chain_block_number ON chain(block_number);
+                     CREATE INDEX idx_chain_node_vkey ON chain(node_vkey);
+                     CREATE INDEX idx_chain_pool_id ON chain(pool_id);
+                     CREATE INDEX idx_chain_orphaned_block_number ON chain(orphaned, block_number);
+                     DROP INDEX IF EXISTS idx_chain_active_intersect;
                      UPDATE db_version SET version = 5;",
+                )
+                .unwrap();
+            store
+        }
+
+        fn v6_store(&self) -> SqLiteBlockStore {
+            let store = SqLiteBlockStore::new(&self.db_path()).unwrap();
+            store
+                .db
+                .execute_batch(
+                    "CREATE INDEX idx_chain_slot_number ON chain(slot_number);
+                     CREATE INDEX idx_chain_orphaned ON chain(orphaned);
+                     CREATE INDEX idx_chain_block_number ON chain(block_number);
+                     CREATE INDEX idx_chain_node_vkey ON chain(node_vkey);
+                     CREATE INDEX idx_chain_pool_id ON chain(pool_id);
+                     CREATE INDEX idx_chain_orphaned_block_number ON chain(orphaned, block_number);
+                     UPDATE db_version SET version = 6;",
                 )
                 .unwrap();
             store
@@ -837,14 +864,28 @@ mod tests {
             .unwrap()
     }
 
+    fn chain_indexes(db: &Connection) -> Vec<String> {
+        db.prepare("SELECT name FROM sqlite_schema WHERE type = 'index' AND tbl_name = 'chain' ORDER BY name")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
     fn assert_active_chain_indexes(db: &Connection) {
+        assert_eq!(
+            chain_indexes(db),
+            [
+                "idx_chain_active_intersect",
+                "idx_chain_hash",
+                "idx_chain_orphaned_slot_number",
+            ]
+        );
+        assert_eq!(index_columns(db, "idx_chain_hash"), ["hash"]);
         assert_eq!(
             index_columns(db, "idx_chain_orphaned_slot_number"),
             ["orphaned", "slot_number"]
-        );
-        assert_eq!(
-            index_columns(db, "idx_chain_orphaned_block_number"),
-            ["orphaned", "block_number"]
         );
         assert_eq!(
             index_columns(db, "idx_chain_active_intersect"),
@@ -906,16 +947,8 @@ mod tests {
                     SqLiteBlockStore::DB_VERSION
                 );
                 assert_active_chain_indexes(&store.db);
-                if existing_indexes == "_681" {
-                    assert_eq!(
-                        index_columns(&store.db, "idx_chain_orphaned_slot_number_681"),
-                        ["orphaned", "slot_number"]
-                    );
-                    assert_eq!(
-                        index_columns(&store.db, "idx_chain_orphaned_block_number_681"),
-                        ["orphaned", "block_number"]
-                    );
-                }
+                assert!(index_columns(&store.db, "idx_chain_orphaned_slot_number_681").is_empty());
+                assert!(index_columns(&store.db, "idx_chain_orphaned_block_number_681").is_empty());
                 assert_eq!(chain_state(&store), state);
                 assert_eq!(persisted_rows(&store.db, "chain"), chain);
                 assert_eq!(persisted_rows(&store.db, "slots"), slots);
@@ -942,8 +975,9 @@ mod tests {
         store.sql_save_slots(1, "pool", 1, "[10]", "saved-hash").unwrap();
         store
             .db
-            .execute_batch("CREATE TABLE idx_chain_orphaned_block_number (collision)")
+            .execute_batch("CREATE TABLE idx_chain_orphaned_slot_number (collision)")
             .unwrap();
+        let v4_indexes = chain_indexes(&store.db);
         let state = chain_state(&store);
         let chain = persisted_rows(&store.db, "chain");
         let slots = persisted_rows(&store.db, "slots");
@@ -959,16 +993,17 @@ mod tests {
                 .unwrap(),
             4
         );
+        assert_eq!(chain_indexes(&db), v4_indexes);
         assert!(!db
             .query_row::<bool, _, _>(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'idx_chain_orphaned_slot_number')",
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'index' AND name = 'idx_chain_orphaned_slot_number')",
                 [],
                 |row| row.get(0),
             )
             .unwrap());
         assert_eq!(persisted_rows(&db, "chain"), chain);
         assert_eq!(persisted_rows(&db, "slots"), slots);
-        db.execute_batch("DROP TABLE idx_chain_orphaned_block_number").unwrap();
+        db.execute_batch("DROP TABLE idx_chain_orphaned_slot_number").unwrap();
         drop(db);
 
         let store = SqLiteBlockStore::new(&fixture.db_path()).unwrap();
@@ -1068,6 +1103,7 @@ mod tests {
         }
         drop(store);
         let mut store = SqLiteBlockStore::new(&fixture.db_path()).unwrap();
+        assert_active_chain_indexes(&store.db);
         let sqlite_version: String = store
             .db
             .query_row("SELECT sqlite_version()", [], |row| row.get(0))
@@ -1301,7 +1337,7 @@ mod tests {
     #[test]
     fn schema_metadata_fails_closed() {
         for marker in [
-            "UPDATE db_version SET version = 7",
+            "UPDATE db_version SET version = 8",
             "DROP TABLE db_version",
             "DELETE FROM db_version",
             "INSERT INTO db_version VALUES (3)",
@@ -1335,10 +1371,10 @@ mod tests {
             };
             drop(store);
             let result = SqLiteBlockStore::new(&fixture.db_path());
-            if marker == "UPDATE db_version SET version = 7" {
+            if marker == "UPDATE db_version SET version = 8" {
                 assert!(matches!(
                     result,
-                    Err(Error::UnsupportedSchemaVersion { found: 7, supported: 6 })
+                    Err(Error::UnsupportedSchemaVersion { found: 8, supported: 7 })
                 ));
             } else {
                 assert!(matches!(result, Err(Error::DataIntegrity(_))));
@@ -1373,101 +1409,107 @@ mod tests {
 
     #[test]
     fn legacy_versions_zero_through_three_migrate_headers_and_slots() {
-        for version in 0..=3 {
-            let fixture = Fixture::new();
-            let db = Connection::open(fixture.db_path()).unwrap();
-            db.execute_batch("CREATE TABLE db_version(version INTEGER PRIMARY KEY)")
-                .unwrap();
-            db.execute("INSERT INTO db_version VALUES (?1)", [version]).unwrap();
-            if version >= 1 {
-                db.execute_batch(
-                    "CREATE TABLE chain (
-                     id INTEGER PRIMARY KEY AUTOINCREMENT,
-                     block_number INTEGER NOT NULL, slot_number INTEGER NOT NULL,
-                     hash TEXT NOT NULL, prev_hash TEXT NOT NULL, eta_v TEXT NOT NULL,
-                     node_vkey TEXT NOT NULL, node_vrf_vkey TEXT NOT NULL,
-                     eta_vrf_0 TEXT NOT NULL, eta_vrf_1 TEXT NOT NULL,
-                     leader_vrf_0 TEXT NOT NULL, leader_vrf_1 TEXT NOT NULL,
-                     block_size INTEGER NOT NULL, block_body_hash TEXT NOT NULL,
-                     pool_opcert TEXT NOT NULL, unknown_0 INTEGER NOT NULL,
-                     unknown_1 INTEGER NOT NULL, unknown_2 TEXT NOT NULL,
-                     protocol_major_version INTEGER NOT NULL, protocol_minor_version INTEGER NOT NULL,
-                     orphaned INTEGER NOT NULL DEFAULT 0);
-                     CREATE INDEX idx_chain_slot_number ON chain(slot_number);
-                     CREATE INDEX idx_chain_orphaned ON chain(orphaned);
-                     CREATE INDEX idx_chain_hash ON chain(hash);
-                     CREATE INDEX idx_chain_block_number ON chain(block_number);",
-                )
-                .unwrap();
-                db.execute(
-                    "INSERT INTO chain (block_number, slot_number, hash, prev_hash, eta_v,
-                     node_vkey, node_vrf_vkey, eta_vrf_0, eta_vrf_1, leader_vrf_0, leader_vrf_1,
-                     block_size, block_body_hash, pool_opcert, unknown_0, unknown_1, unknown_2,
-                     protocol_major_version, protocol_minor_version)
-                     VALUES (1, 10, ?1, ?2, ?2, ?3, '', '', '', '', '', 0, '', '', 0, 0, '', 2, 0)",
-                    [hex::encode([1; 32]), hex::encode([0; 32]), hex::encode([4; 32])],
-                )
-                .unwrap();
+        for empty_chain in [false, true] {
+            for version in 0..=3 {
+                let fixture = Fixture::new();
+                let db = Connection::open(fixture.db_path()).unwrap();
+                db.execute_batch("CREATE TABLE db_version(version INTEGER PRIMARY KEY)")
+                    .unwrap();
+                db.execute("INSERT INTO db_version VALUES (?1)", [version]).unwrap();
+                if version >= 1 {
+                    db.execute_batch(
+                        "CREATE TABLE chain (
+                         id INTEGER PRIMARY KEY AUTOINCREMENT,
+                         block_number INTEGER NOT NULL, slot_number INTEGER NOT NULL,
+                         hash TEXT NOT NULL, prev_hash TEXT NOT NULL, eta_v TEXT NOT NULL,
+                         node_vkey TEXT NOT NULL, node_vrf_vkey TEXT NOT NULL,
+                         eta_vrf_0 TEXT NOT NULL, eta_vrf_1 TEXT NOT NULL,
+                         leader_vrf_0 TEXT NOT NULL, leader_vrf_1 TEXT NOT NULL,
+                         block_size INTEGER NOT NULL, block_body_hash TEXT NOT NULL,
+                         pool_opcert TEXT NOT NULL, unknown_0 INTEGER NOT NULL,
+                         unknown_1 INTEGER NOT NULL, unknown_2 TEXT NOT NULL,
+                         protocol_major_version INTEGER NOT NULL, protocol_minor_version INTEGER NOT NULL,
+                         orphaned INTEGER NOT NULL DEFAULT 0);
+                         CREATE INDEX idx_chain_slot_number ON chain(slot_number);
+                         CREATE INDEX idx_chain_orphaned ON chain(orphaned);
+                         CREATE INDEX idx_chain_hash ON chain(hash);
+                         CREATE INDEX idx_chain_block_number ON chain(block_number);",
+                    )
+                    .unwrap();
+                    if !empty_chain {
+                        db.execute(
+                            "INSERT INTO chain (block_number, slot_number, hash, prev_hash, eta_v,
+                             node_vkey, node_vrf_vkey, eta_vrf_0, eta_vrf_1, leader_vrf_0, leader_vrf_1,
+                             block_size, block_body_hash, pool_opcert, unknown_0, unknown_1, unknown_2,
+                             protocol_major_version, protocol_minor_version)
+                             VALUES (1, 10, ?1, ?2, ?2, ?3, '', '', '', '', '', 0, '', '', 0, 0, '', 2, 0)",
+                            [hex::encode([1; 32]), hex::encode([0; 32]), hex::encode([4; 32])],
+                        )
+                        .unwrap();
+                    }
+                }
+                if version >= 2 {
+                    db.execute_batch(
+                        "CREATE TABLE slots (
+                         id INTEGER PRIMARY KEY AUTOINCREMENT, epoch INTEGER NOT NULL,
+                         pool_id TEXT NOT NULL, slot_qty INTEGER NOT NULL, slots TEXT NOT NULL,
+                         hash TEXT NOT NULL, UNIQUE(epoch,pool_id));",
+                    )
+                    .unwrap();
+                    db.execute(
+                        "INSERT INTO slots(epoch,pool_id,slot_qty,slots,hash) VALUES (1,'pool',1,'[10]','old')",
+                        [],
+                    )
+                    .unwrap();
+                }
+                if version >= 3 {
+                    db.execute_batch(
+                        "CREATE INDEX idx_chain_node_vkey ON chain(node_vkey);
+                         ALTER TABLE chain ADD COLUMN pool_id TEXT NOT NULL DEFAULT '';
+                         CREATE INDEX idx_chain_pool_id ON chain(pool_id);",
+                    )
+                    .unwrap();
+                    if !empty_chain {
+                        db.execute(
+                            "UPDATE chain SET pool_id=?1",
+                            [hex::encode(Hasher::<224>::hash(&[4; 32]))],
+                        )
+                        .unwrap();
+                    }
+                }
+                drop(db);
+                let mut store = SqLiteBlockStore::new(&fixture.db_path()).unwrap();
+                assert_eq!(
+                    store
+                        .db
+                        .query_row::<i64, _, _>("SELECT version FROM db_version", [], |row| row.get(0))
+                        .unwrap(),
+                    SqLiteBlockStore::DB_VERSION
+                );
+                assert_active_chain_indexes(&store.db);
+                if version >= 1 && !empty_chain {
+                    assert_eq!(store.sql_load_blocks().unwrap(), vec![(10, vec![1; 32])]);
+                    let block = store.sql_find_block_by_hash(&hex::encode([1; 32])).unwrap().unwrap();
+                    assert_eq!(block.block_number, 1);
+                    assert_eq!(block.pool_id, hex::encode(Hasher::<224>::hash(&[4; 32])));
+                    store.sql_save_block(&[header(2, 20, 2, 1)], &"00".repeat(32)).unwrap();
+                } else {
+                    assert!(store.sql_load_blocks().unwrap().is_empty());
+                    store.sql_save_block(&[header(1, 10, 1, 0)], &"00".repeat(32)).unwrap();
+                }
+                if version >= 2 {
+                    assert_eq!(store.sql_get_previous_slots(1, "pool").unwrap(), Some("[10]".into()));
+                }
+                store.sql_save_slots(1, "pool", 2, "[20,30]", "new").unwrap();
+                assert_eq!(store.sql_get_current_slots(1, "pool").unwrap(), (2, "new".into()));
+                assert_eq!(store.sql_get_previous_slots(1, "pool").unwrap(), Some("[20,30]".into()));
             }
-            if version >= 2 {
-                db.execute_batch(
-                    "CREATE TABLE slots (
-                     id INTEGER PRIMARY KEY AUTOINCREMENT, epoch INTEGER NOT NULL,
-                     pool_id TEXT NOT NULL, slot_qty INTEGER NOT NULL, slots TEXT NOT NULL,
-                     hash TEXT NOT NULL, UNIQUE(epoch,pool_id));",
-                )
-                .unwrap();
-                db.execute(
-                    "INSERT INTO slots(epoch,pool_id,slot_qty,slots,hash) VALUES (1,'pool',1,'[10]','old')",
-                    [],
-                )
-                .unwrap();
-            }
-            if version >= 3 {
-                db.execute_batch(
-                    "CREATE INDEX idx_chain_node_vkey ON chain(node_vkey);
-                     ALTER TABLE chain ADD COLUMN pool_id TEXT NOT NULL DEFAULT '';
-                     CREATE INDEX idx_chain_pool_id ON chain(pool_id);",
-                )
-                .unwrap();
-                db.execute(
-                    "UPDATE chain SET pool_id=?1",
-                    [hex::encode(Hasher::<224>::hash(&[4; 32]))],
-                )
-                .unwrap();
-            }
-            drop(db);
-            let mut store = SqLiteBlockStore::new(&fixture.db_path()).unwrap();
-            assert_eq!(
-                store
-                    .db
-                    .query_row::<i64, _, _>("SELECT version FROM db_version", [], |row| row.get(0))
-                    .unwrap(),
-                SqLiteBlockStore::DB_VERSION
-            );
-            assert_active_chain_indexes(&store.db);
-            if version >= 1 {
-                assert_eq!(store.sql_load_blocks().unwrap(), vec![(10, vec![1; 32])]);
-                let block = store.sql_find_block_by_hash(&hex::encode([1; 32])).unwrap().unwrap();
-                assert_eq!(block.block_number, 1);
-                assert_eq!(block.pool_id, hex::encode(Hasher::<224>::hash(&[4; 32])));
-                store.sql_save_block(&[header(2, 20, 2, 1)], &"00".repeat(32)).unwrap();
-            } else {
-                assert!(store.sql_load_blocks().unwrap().is_empty());
-                store.sql_save_block(&[header(1, 10, 1, 0)], &"00".repeat(32)).unwrap();
-            }
-            if version >= 2 {
-                assert_eq!(store.sql_get_previous_slots(1, "pool").unwrap(), Some("[10]".into()));
-            }
-            store.sql_save_slots(1, "pool", 2, "[20,30]", "new").unwrap();
-            assert_eq!(store.sql_get_current_slots(1, "pool").unwrap(), (2, "new".into()));
-            assert_eq!(store.sql_get_previous_slots(1, "pool").unwrap(), Some("[20,30]".into()));
         }
     }
 
     #[test]
-    fn legacy_versions_zero_through_five_migrate_and_v5_failure_rolls_back() {
-        for version in 0..=5 {
+    fn legacy_versions_zero_through_six_migrate_and_upgrade_failures_roll_back() {
+        for version in 0..=6 {
             let fixture = Fixture::new();
             let db = Connection::open(fixture.db_path()).unwrap();
             db.execute_batch("CREATE TABLE db_version(version INTEGER PRIMARY KEY)")
@@ -1550,6 +1592,14 @@ mod tests {
                 )
                 .unwrap();
             }
+            if version >= 6 {
+                db.execute_batch(
+                    "CREATE INDEX idx_chain_active_intersect ON chain(orphaned, block_number, slot_number, hash);
+                     CREATE INDEX idx_chain_orphaned_slot_number_681 ON chain(orphaned, slot_number);
+                     CREATE INDEX idx_chain_orphaned_block_number_681 ON chain(orphaned, block_number);",
+                )
+                .unwrap();
+            }
             drop(db);
 
             let mut store = SqLiteBlockStore::new(&fixture.db_path()).unwrap();
@@ -1587,6 +1637,7 @@ mod tests {
             .db
             .execute_batch("CREATE TABLE idx_chain_active_intersect (collision)")
             .unwrap();
+        let v5_indexes = chain_indexes(&store.db);
         let chain = persisted_rows(&store.db, "chain");
         let slots = persisted_rows(&store.db, "slots");
         drop(store);
@@ -1601,9 +1652,66 @@ mod tests {
                 .unwrap(),
             5
         );
+        assert_eq!(chain_indexes(&db), v5_indexes);
         assert_eq!(persisted_rows(&db, "chain"), chain);
         assert_eq!(persisted_rows(&db, "slots"), slots);
         db.execute_batch("DROP TABLE idx_chain_active_intersect").unwrap();
+        drop(db);
+
+        let mut store = SqLiteBlockStore::new(&fixture.db_path()).unwrap();
+        assert_active_chain_indexes(&store.db);
+        assert_eq!(
+            store
+                .db
+                .query_row::<i64, _, _>("SELECT version FROM db_version", [], |row| row.get(0))
+                .unwrap(),
+            SqLiteBlockStore::DB_VERSION
+        );
+        assert_eq!(
+            store.sql_load_intersect_blocks().unwrap(),
+            vec![(20, vec![2; 32]), (10, vec![1; 32])]
+        );
+        drop(store);
+
+        let fixture = Fixture::new();
+        let mut store = fixture.v6_store();
+        store
+            .sql_save_block(
+                &[header(1, 10, 1, 0), header(2, 20, 2, 1), header(3, 30, 3, 2)],
+                &"00".repeat(32),
+            )
+            .unwrap();
+        store.sql_rollback_to(&Point::Specific(20, vec![2; 32])).unwrap();
+        store.sql_save_slots(2, "pool", 1, "[20]", "v6-hash").unwrap();
+        store
+            .db
+            .execute_batch(
+                "CREATE INDEX idx_chain_orphaned_slot_number_681 ON chain(orphaned, slot_number);
+                 CREATE INDEX idx_chain_orphaned_block_number_681 ON chain(orphaned, block_number);
+                 CREATE TRIGGER fail_v7_upgrade BEFORE UPDATE ON db_version
+                 BEGIN SELECT RAISE(ABORT, 'injected v7 upgrade failure'); END;",
+            )
+            .unwrap();
+        let v6_indexes = chain_indexes(&store.db);
+        assert_eq!(v6_indexes.len(), 11);
+        let chain = persisted_rows(&store.db, "chain");
+        let slots = persisted_rows(&store.db, "slots");
+        drop(store);
+
+        assert!(matches!(
+            SqLiteBlockStore::new(&fixture.db_path()),
+            Err(Error::Sqlite(_))
+        ));
+        let db = Connection::open(fixture.db_path()).unwrap();
+        assert_eq!(
+            db.query_row::<i64, _, _>("SELECT version FROM db_version", [], |row| row.get(0))
+                .unwrap(),
+            6
+        );
+        assert_eq!(chain_indexes(&db), v6_indexes);
+        assert_eq!(persisted_rows(&db, "chain"), chain);
+        assert_eq!(persisted_rows(&db, "slots"), slots);
+        db.execute_batch("DROP TRIGGER fail_v7_upgrade").unwrap();
         drop(db);
 
         let mut store = SqLiteBlockStore::new(&fixture.db_path()).unwrap();
@@ -1672,6 +1780,7 @@ mod tests {
         drop(store);
 
         let mut store = SqLiteBlockStore::new(&fixture.db_path()).unwrap();
+        assert_active_chain_indexes(&store.db);
         for (sql, param_count) in [
             (SqLiteBlockStore::TIP_INTERSECT_BLOCK_SQL, 0usize),
             (SqLiteBlockStore::ANCESTOR_INTERSECT_BLOCKS_SQL, 19usize),
@@ -1726,6 +1835,218 @@ mod tests {
             let expected_hash = hex::decode(format!("{expected_number:064x}")).unwrap();
             assert_eq!(checkpoints[idx], (20 * expected_number, expected_hash));
         }
+
+        let sqlite_exact_steps =
+            |store: &mut SqLiteBlockStore, op: &mut dyn FnMut(&mut SqLiteBlockStore) -> Result<(), Error>| -> usize {
+                let steps = Arc::new(AtomicUsize::new(0));
+                let counter = Arc::clone(&steps);
+                store
+                    .db
+                    .progress_handler(
+                        1,
+                        Some(move || {
+                            counter.fetch_add(1, Ordering::Relaxed);
+                            false
+                        }),
+                    )
+                    .unwrap();
+                op(store).unwrap();
+                store.db.progress_handler(0, None::<fn() -> bool>).unwrap();
+                steps.load(Ordering::Relaxed)
+            };
+
+        let genesis = "00".repeat(32);
+        let mut extension = header(BLOCKS + 1, 20 * (BLOCKS + 1), 23, 0);
+        extension.hash = hex::decode(format!("{:064x}", BLOCKS + 1)).unwrap();
+        extension.prev_hash = hex::decode(format!("{BLOCKS:064x}")).unwrap();
+        let append_steps = sqlite_exact_steps(&mut store, &mut |s| {
+            s.sql_save_block(std::slice::from_ref(&extension), &genesis)
+        });
+        eprintln!("300k append exact VDBE steps: {append_steps}");
+        assert!(
+            append_steps < 170,
+            "append exact VDBE steps {append_steps} exceeded v7 bound (< 170)"
+        );
+
+        let rollback_point = Point::Specific(20 * BLOCKS, extension.prev_hash.clone());
+        let rollback_steps = sqlite_exact_steps(&mut store, &mut |s| s.sql_rollback_to(&rollback_point));
+        eprintln!("300k specific rollback exact VDBE steps: {rollback_steps}");
+        assert!(
+            rollback_steps < 130,
+            "specific rollback exact VDBE steps {rollback_steps} exceeded v7 bound (< 130)"
+        );
+    }
+
+    #[test]
+    fn v7_save_block_reduces_wal_frames_and_reuses_freelist_pages_without_vacuum() {
+        const SEEDED_BLOCKS: u64 = 30_000;
+        let batch_after_seed: Vec<BlockHeader> = (1..=1024_u64)
+            .map(|offset| {
+                let number = SEEDED_BLOCKS + offset;
+                let mut blk = header(number, 20 * number, (number % 251) as u8, 0);
+                blk.hash = Hasher::<256>::hash(&number.to_be_bytes()).as_slice().to_vec();
+                blk.node_vkey = Hasher::<256>::hash(&(number ^ 0x55aa_55aa).to_be_bytes())
+                    .as_slice()
+                    .to_vec();
+                blk.prev_hash = if offset == 1 {
+                    hex::decode(format!("{SEEDED_BLOCKS:064x}")).unwrap()
+                } else {
+                    Hasher::<256>::hash(&(number - 1).to_be_bytes()).as_slice().to_vec()
+                };
+                blk
+            })
+            .collect();
+        let genesis = "00".repeat(32);
+
+        let measure_save = |with_legacy_indexes: bool| -> (i64, u64, std::time::Duration) {
+            let fixture = Fixture::new();
+            let wal_path = fixture.0.join("chain.db-wal");
+            let mut store = SqLiteBlockStore::new(&fixture.db_path()).unwrap();
+            if with_legacy_indexes {
+                store
+                    .db
+                    .execute_batch(
+                        "CREATE INDEX idx_chain_slot_number ON chain(slot_number);
+                         CREATE INDEX idx_chain_orphaned ON chain(orphaned);
+                         CREATE INDEX idx_chain_block_number ON chain(block_number);
+                         CREATE INDEX idx_chain_node_vkey ON chain(node_vkey);
+                         CREATE INDEX idx_chain_pool_id ON chain(pool_id);
+                         CREATE INDEX idx_chain_orphaned_block_number ON chain(orphaned, block_number);
+                         CREATE INDEX idx_chain_orphaned_slot_number_681 ON chain(orphaned, slot_number);
+                         CREATE INDEX idx_chain_orphaned_block_number_681 ON chain(orphaned, block_number);",
+                    )
+                    .unwrap();
+            }
+            store
+                .db
+                .execute(
+                    "WITH RECURSIVE cnt(n) AS (
+                         SELECT 1 UNION ALL SELECT n + 1 FROM cnt WHERE n < ?1
+                     )
+                     INSERT INTO chain (
+                         block_number, slot_number, hash, prev_hash, eta_v,
+                         node_vkey, node_vrf_vkey, eta_vrf_0, eta_vrf_1, leader_vrf_0, leader_vrf_1,
+                         block_size, block_body_hash, pool_opcert, unknown_0, unknown_1, unknown_2,
+                         protocol_major_version, protocol_minor_version, pool_id, block_vrf_0, block_vrf_1, orphaned
+                     )
+                     SELECT
+                         n,
+                         20 * n,
+                         CASE WHEN n = ?1 THEN printf('%064x', n)
+                              ELSE printf('%08x%016x%016x%024x', ((n * 2654435761 + 12345) & 4294967295), n, n, n)
+                         END,
+                         printf('%064x', n - 1),
+                         ?2,
+                         printf('%08x%016x%016x%024x', ((n * 2246822519 + 1) & 4294967295), n, n, n),
+                         '', '', '', '', '', 0, '', '', 0, 0, '', 2, 0,
+                         printf('%08x%016x%016x%016x', ((n * 3266489917 + 1013904223) & 4294967295), n, n, n),
+                         '', '', 0
+                     FROM cnt",
+                    rusqlite::params![SEEDED_BLOCKS, &"00".repeat(32)],
+                )
+                .unwrap();
+            store.db.execute_batch("PRAGMA wal_autocheckpoint = 0").unwrap();
+            let _: (i64, i64, i64) = store
+                .db
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })
+                .unwrap();
+
+            let start = std::time::Instant::now();
+            store.sql_save_block(&batch_after_seed, &genesis).unwrap();
+            let elapsed = start.elapsed();
+            let wal_bytes = std::fs::metadata(&wal_path).unwrap().len();
+            let (busy, log_frames, checkpointed): (i64, i64, i64) = store
+                .db
+                .query_row("PRAGMA wal_checkpoint(RESTART)", [], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })
+                .unwrap();
+            assert_eq!(busy, 0);
+            assert_eq!(log_frames, checkpointed);
+            assert!(log_frames > 0);
+            (log_frames, wal_bytes, elapsed)
+        };
+
+        let (v7_frames, v7_wal_bytes, v7_elapsed) = measure_save(false);
+        let (legacy_frames, legacy_wal_bytes, legacy_elapsed) = measure_save(true);
+        eprintln!(
+            "sql_save_block (1024 blocks on 30k store): v7={v7_frames} WAL frames / {v7_wal_bytes} B ({v7_elapsed:?}), legacy={legacy_frames} WAL frames / {legacy_wal_bytes} B ({legacy_elapsed:?})"
+        );
+        assert!(
+            v7_frames * 5 < legacy_frames * 3,
+            "expected v7 WAL frames ({v7_frames}) to be < 60% of legacy 11-index WAL frames ({legacy_frames})"
+        );
+        assert!(
+            v7_wal_bytes * 5 < legacy_wal_bytes * 3,
+            "expected v7 WAL bytes ({v7_wal_bytes}) to be < 60% of legacy 11-index WAL bytes ({legacy_wal_bytes})"
+        );
+
+        // Verify v6 -> v7 upgrade moves redundant index pages onto the freelist without VACUUM and reuses them.
+        let initial_batch: Vec<BlockHeader> = (1..=1024_u64)
+            .map(|number| {
+                let mut blk = header(number, 20 * number, (number % 251) as u8, 0);
+                blk.hash = Hasher::<256>::hash(&number.to_be_bytes()).as_slice().to_vec();
+                blk.prev_hash = if number == 1 {
+                    vec![0; 32]
+                } else {
+                    Hasher::<256>::hash(&(number - 1).to_be_bytes()).as_slice().to_vec()
+                };
+                blk
+            })
+            .collect();
+        let reuse_batch: Vec<BlockHeader> = (1025..=1152_u64)
+            .map(|number| {
+                let mut blk = header(number, 20 * number, (number % 251) as u8, 0);
+                blk.hash = Hasher::<256>::hash(&number.to_be_bytes()).as_slice().to_vec();
+                blk.prev_hash = Hasher::<256>::hash(&(number - 1).to_be_bytes()).as_slice().to_vec();
+                blk
+            })
+            .collect();
+
+        let fixture = Fixture::new();
+        let mut v6 = fixture.v6_store();
+        v6.db
+            .execute_batch(
+                "CREATE INDEX idx_chain_orphaned_slot_number_681 ON chain(orphaned, slot_number);
+                 CREATE INDEX idx_chain_orphaned_block_number_681 ON chain(orphaned, block_number);",
+            )
+            .unwrap();
+        v6.sql_save_block(&initial_batch, &genesis).unwrap();
+        let _: (i64, i64, i64) = v6
+            .db
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .unwrap();
+        let page_count_before: i64 = v6.db.query_row("PRAGMA page_count", [], |row| row.get(0)).unwrap();
+        drop(v6);
+
+        let mut v7 = SqLiteBlockStore::new(&fixture.db_path()).unwrap();
+        assert_active_chain_indexes(&v7.db);
+        let _: (i64, i64, i64) = v7
+            .db
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .unwrap();
+        let page_count_after_upgrade: i64 = v7.db.query_row("PRAGMA page_count", [], |row| row.get(0)).unwrap();
+        let freelist_after_upgrade: i64 = v7.db.query_row("PRAGMA freelist_count", [], |row| row.get(0)).unwrap();
+        assert_eq!(page_count_after_upgrade, page_count_before);
+        assert!(freelist_after_upgrade > 0);
+
+        v7.sql_save_block(&reuse_batch, &genesis).unwrap();
+        let _: (i64, i64, i64) = v7
+            .db
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .unwrap();
+        let page_count_after_reuse: i64 = v7.db.query_row("PRAGMA page_count", [], |row| row.get(0)).unwrap();
+        let freelist_after_reuse: i64 = v7.db.query_row("PRAGMA freelist_count", [], |row| row.get(0)).unwrap();
+        assert_eq!(page_count_after_reuse, page_count_before);
+        assert!(freelist_after_reuse < freelist_after_upgrade);
     }
 
     #[test]
@@ -1771,8 +2092,8 @@ mod tests {
         assert!(
             empty_plan
                 .iter()
-                .any(|detail| detail.contains("USING INDEX idx_chain_orphaned")),
-            "expected USING INDEX idx_chain_orphaned in {empty_plan:?}"
+                .any(|detail| detail.contains("USING INDEX idx_chain_orphaned_slot_number")),
+            "expected USING INDEX idx_chain_orphaned_slot_number in {empty_plan:?}"
         );
 
         let insert_row = |store: &SqLiteBlockStore, block_number: u64, slot: u64, hash: &str, orphaned: bool| {
