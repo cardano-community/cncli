@@ -7,7 +7,8 @@ Usage: scripts/verify-local.sh [--staged | --ci]
 
 Modes:
   --staged   Run repository hygiene, ShellCheck, Actionlint, cargo fmt,
-             cargo check --locked, and cargo clippy --locked --release --all-targets (default).
+             manifest/git-pin jq checks, cargo deny, cargo check --locked,
+             and cargo clippy --locked --release --all-targets (default).
   --ci       Run all --staged checks plus cargo test --locked --release and
              offline loopback-isolated tests.
   -h, --help Show this help message.
@@ -59,7 +60,7 @@ fi
 repo_root="$(git rev-parse --show-toplevel)"
 cd "${repo_root}"
 
-required_tools=(git cargo rustc shellcheck actionlint)
+required_tools=(git cargo rustc jq shellcheck actionlint)
 for tool in "${required_tools[@]}"; do
   if ! command -v "${tool}" >/dev/null 2>&1; then
     echo "Error: required tool '${tool}' is not installed or not in PATH." >&2
@@ -74,6 +75,11 @@ fi
 
 if ! cargo clippy --version >/dev/null 2>&1; then
   echo "Error: 'clippy' component is required (cargo clippy --version failed)." >&2
+  exit 1
+fi
+
+if ! cargo deny --version >/dev/null 2>&1; then
+  echo "Error: 'cargo-deny' is required (cargo deny --version failed)." >&2
   exit 1
 fi
 
@@ -300,6 +306,44 @@ if [[ "${mode}" == "staged" ]]; then
     fi
   fi
 fi
+
+echo "==> Verifying Cargo.toml license, git rev pins, and compiler guardrails"
+actual_rustc="$(unset RUSTUP_TOOLCHAIN && rustc -V | tr -d '\r')"
+if [[ "${actual_rustc}" == *-nightly* || "${actual_rustc}" == *-dev* ]]; then
+  echo "Error: stable rustc is required for curve25519-dalek safety, got: ${actual_rustc}" >&2
+  exit 1
+fi
+if grep -Eq 'avx512ifma|simd_backend|curve25519_dalek_backend|target-cpu=native' .cargo/config.toml Cargo.toml; then
+  echo "Error: forbidden AVX-512 or simd_backend setting in .cargo/config.toml or Cargo.toml." >&2
+  exit 1
+fi
+combined_rustflags="${RUSTFLAGS:-}${CARGO_ENCODED_RUSTFLAGS:-}"
+if [[ "${combined_rustflags}" =~ (avx512ifma|simd_backend|curve25519_dalek_backend|target-cpu=native) ]]; then
+  echo "Error: forbidden AVX-512 or simd_backend flag in RUSTFLAGS." >&2
+  exit 1
+fi
+(
+  unset RUSTUP_TOOLCHAIN
+  cargo metadata --locked --no-deps --format-version 1
+) | jq -e '
+  (.packages[] | select(.name == "cncli")) as $pkg
+  | ($pkg.license == "Apache-2.0")
+  and (
+    [ $pkg.dependencies[] | select(.source != null and (.source | startswith("git+"))) ]
+    | length > 0
+    and all(
+      ((.req | type) == "string" and .req != "*" and (.req | length > 0))
+      and (.source | test("^git\\+https://[^?]+\\?rev=[0-9a-f]{40}$"))
+    )
+  )
+  and (
+    [ $pkg.dependencies[] | select(.name == "curve25519-dalek") ]
+    | all((.features | index("simd_backend")) == null)
+  )
+' >/dev/null
+
+echo "==> Running cargo deny --locked check advisories licenses sources bans"
+cargo deny --locked check advisories licenses sources bans
 
 echo "==> Running cargo fmt --all -- --check"
 cargo fmt --all -- --check
