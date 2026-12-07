@@ -29,12 +29,12 @@ jobs:
       - name: Run shellcheck
         shell: bash
         run: |
-          ARCHIVE="$RUNNER_TEMP/shellcheck-v0.11.0.linux.x86_64.tar.xz"
+          ARCHIVE="$RUNNER_TEMP/shellcheck-v0.12.0.linux.x86_64.tar.xz"
           curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o "$ARCHIVE" \
-            https://github.com/koalaman/shellcheck/releases/download/v0.11.0/shellcheck-v0.11.0.linux.x86_64.tar.xz
-          echo "8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198  $ARCHIVE" | sha256sum -c -
+            https://github.com/koalaman/shellcheck/releases/download/v0.12.0/shellcheck-v0.12.0.linux.x86_64.tar.xz
+          echo "28827970d4166f58329182a0593f506ea54b40e34f18414ff43392baff9dc754  $ARCHIVE" | sha256sum -c -
           mkdir -p "$RUNNER_TEMP/lint-bin"
-          tar -xJf "$ARCHIVE" -C "$RUNNER_TEMP/lint-bin" --strip-components=1 shellcheck-v0.11.0/shellcheck
+          tar -xJf "$ARCHIVE" -C "$RUNNER_TEMP/lint-bin" --strip-components=1 shellcheck-v0.12.0/shellcheck
           echo "$RUNNER_TEMP/lint-bin" >> "$GITHUB_PATH"
           "$RUNNER_TEMP/lint-bin/shellcheck" --version
           "$RUNNER_TEMP/lint-bin/shellcheck" .githooks/* scripts/*.sh
@@ -101,14 +101,14 @@ jobs:
           printf 'channel=%s\n' "$channel" >> "$GITHUB_OUTPUT"
 
       - name: Install pinned stable toolchain
-        uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # stable action
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable action
         with:
           toolchain: ${{ steps.toolchain.outputs.channel }}
 
       - name: Install cargo-deny
-        uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
         with:
-          tool: cargo-deny@0.22.2
+          tool: cargo-deny@0.22.3
 
       - name: Verify manifest license, git pins, and compiler guardrails
         shell: bash
@@ -122,8 +122,8 @@ jobs:
             exit 1
           fi
           deny_version="$(cargo deny --version | tr -d '\r')"
-          if [[ "$deny_version" != "cargo-deny 0.22.2"* ]]; then
-            echo "Expected cargo-deny 0.22.2, got: ${deny_version}" >&2
+          if [[ "$deny_version" != "cargo-deny 0.22.3"* ]]; then
+            echo "Expected cargo-deny 0.22.3, got: ${deny_version}" >&2
             exit 1
           fi
           if grep -Eq 'avx512ifma|simd_backend|curve25519_dalek_backend|target-cpu=native' .cargo/config.toml Cargo.toml; then
@@ -301,7 +301,7 @@ jobs:
           printf 'channel=%s\n' "$channel" >> "$GITHUB_OUTPUT"
 
       - name: Install pinned stable toolchain
-        uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # stable action
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable action
         with:
           toolchain: ${{ steps.toolchain.outputs.channel }}
           targets: ${{ matrix.job.target }}
@@ -358,7 +358,7 @@ jobs:
 
       - name: Install cross
         if: ${{ matrix.job.use-cross }}
-        uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
         env:
           CARGO_NET_OFFLINE: "true"
         with:
@@ -957,7 +957,7 @@ jobs:
           printf 'channel=%s\n' "$channel" >> "$GITHUB_OUTPUT"
 
       - name: Install pinned stable toolchain
-        uses: dtolnay/rust-toolchain@89b12181fb390509a0842a86cc55eeb8eb928c1d # stable action
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable action
         with:
           toolchain: ${{ steps.toolchain.outputs.channel }}
 
@@ -1258,7 +1258,7 @@ jobs:
 
       - name: Attest verified archives
         id: provenance
-        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: ${{ steps.verified.outputs.archives }}
 

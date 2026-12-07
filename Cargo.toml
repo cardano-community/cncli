@@ -25,8 +25,10 @@ redb = "5.0.1"
 # Temporary v2 -> v3 file-format upgrader for existing user databases (Path A migration);
 # remove in a future release after operators have upgraded.
 redb2 = { package = "redb", version = "=2.6.4" }
-regex = "1.13.1"
-reqwest = { version = "0.12.28", default-features = false, features = ["blocking", "rustls-tls-webpki-roots", "rustls-tls", "json", "gzip", "deflate"] }
+regex = "1.13.2"
+reqwest = { version = "0.13.5", default-features = false, features = ["blocking", "rustls", "json", "gzip", "deflate"] }
+rustls = "0.23.48"
+webpki-roots = "1.0.12"
 rusqlite = { version = "0.43.0", features = ["bundled", "fallible_uint"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde-aux = "4.5"
@@ -35,7 +37,7 @@ dashu-int = "0.4.1"
 clap = { version = "4.6.10", features = ["derive", "env"] }
 rand = "0.10.3"
 rayon = "1.12.0"
-tokio = { version = "1.53.1", features = ["rt", "rt-multi-thread", "net", "io-util", "time", "sync", "macros", "process"] }
+tokio = { version = "1.54.1", features = ["rt", "rt-multi-thread", "net", "io-util", "time", "sync", "macros", "process"] }
 thiserror = "2.0.21"
 tracing = "0.1.44"
 tracing-subscriber = "0.3.23"
@@ -46,7 +48,7 @@ zeroize = "1.9.1"
 
 [dev-dependencies]
 rusqlite = { version = "0.43.0", features = ["hooks"] }
-tokio = { version = "1.53.1", features = ["test-util"] }
+tokio = { version = "1.54.1", features = ["test-util"] }
 
 [[test]]
 name = "leaderlog_verifier"
@@ -59,7 +61,7 @@ path = "tests/leaderlog_postgres_script.rs"
 harness = false
 
 [build-dependencies]
-built = { version = "0.8.1", features = ["git2"] }
+built = { version = "0.9.0", features = ["git2"] }
 
 [profile.dev.package."*"]
 opt-level = 2

@@ -13,6 +13,28 @@ pub(crate) mod nodeclient;
 
 pub static APP_USER_AGENT: &str = concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION"),);
 
+pub(crate) fn rustls_client_config() -> rustls::ClientConfig {
+    let root_store = rustls::RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+    };
+    let mut config =
+        rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+            .with_safe_default_protocol_versions()
+            .expect("aws-lc-rs provider supports safe default TLS protocol versions")
+            .with_root_certificates(root_store)
+            .with_no_client_auth();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    config
+}
+
+pub(crate) fn http_client_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder().tls_backend_preconfigured(rustls_client_config())
+}
+
+pub(crate) fn blocking_http_client_builder() -> reqwest::blocking::ClientBuilder {
+    reqwest::blocking::Client::builder().tls_backend_preconfigured(rustls_client_config())
+}
+
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum OutputError {
     #[error("JSON output error: {0}")]
@@ -448,7 +470,7 @@ pub async fn start(cmd: &Command) -> Result<(), Box<dyn std::error::Error + Send
                 return Err("cardano-node not found!".into());
             }
             let (_version_watcher, node_version) = pooltool::NodeVersionWatcher::spawn(cardano_node.clone()).await?;
-            let client = reqwest::Client::builder()
+            let client = http_client_builder()
                 .user_agent(APP_USER_AGENT)
                 .connect_timeout(std::time::Duration::from_secs(5))
                 .timeout(std::time::Duration::from_secs(15))
@@ -820,5 +842,27 @@ mod tests {
         assert_eq!(override_arg.get_env(), Some(OsStr::new("OVERRIDE_TIME")));
         assert!(override_arg.is_hide_set());
         assert!(override_arg.is_hide_env_values_set());
+    }
+
+    #[test]
+    fn http_clients_build_with_preconfigured_aws_lc_webpki_tls() {
+        let tls = crate::rustls_client_config();
+        assert_eq!(tls.alpn_protocols, vec![b"http/1.1".to_vec()]);
+
+        let _async_client = crate::http_client_builder()
+            .no_proxy()
+            .user_agent(crate::APP_USER_AGENT)
+            .connect_timeout(std::time::Duration::from_secs(5))
+            .timeout(std::time::Duration::from_secs(15))
+            .build()
+            .expect("async reqwest client builds with aws-lc-rs + webpki-roots");
+
+        let _blocking_client = crate::blocking_http_client_builder()
+            .no_proxy()
+            .user_agent(crate::APP_USER_AGENT)
+            .connect_timeout(std::time::Duration::from_secs(5))
+            .timeout(std::time::Duration::from_secs(15))
+            .build()
+            .expect("blocking reqwest client builds with aws-lc-rs + webpki-roots");
     }
 }

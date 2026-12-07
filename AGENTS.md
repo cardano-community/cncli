@@ -80,7 +80,7 @@ cargo test --locked --release
 
 ### Dependency Security, License & Pinning Policy (`deny.toml`)
 
-CI (`jobs.security`, `cargo-deny 0.22.2`) and `scripts/verify-local.sh` enforce `deny.toml` across all five release targets (`x86_64-unknown-linux-gnu`, `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, `aarch64-apple-darwin`, `x86_64-pc-windows-msvc`):
+CI (`jobs.security`, `cargo-deny 0.22.3`) and `scripts/verify-local.sh` enforce `deny.toml` across all five release targets (`x86_64-unknown-linux-gnu`, `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, `aarch64-apple-darwin`, `x86_64-pc-windows-msvc`):
 
 - **Manifest metadata & git pins**: `Cargo.toml` sets `license = "Apache-2.0"` (matching `LICENSE`), and every direct git dependency must specify an explicit semver `version` (`wildcards = "deny"`) and a 40-character lowercase commit `rev` SHA on an allowed `txpipe` repository (`pallas`, `vrf`, `curve25519-dalek`). `deny.toml` sets `required-git-spec = "branch"` so `vrf_dalek`'s upstream `branch` dependency on `txpipe/curve25519-dalek` passes graph checks while `jq -e` enforces 40-character `rev` pins on all direct git dependencies in `Cargo.toml`.
 - **Advisories & time-bounded waivers**: `yanked = "deny"`, `unmaintained = "all"`, `unsound = "all"`, and `unused-ignored-advisory = "deny"` are enforced. Every entry in `[advisories].ignore` must set an explicit upstream `reason` and ISO-8601 `expiry` date (`2027-03-01`). `RUSTSEC-2026-0620` (`curve25519-dalek 3.2.0` AVX-512 backend) may only be waived while `cncli` builds on pinned stable `rustc 1.100.1` without nightly `simd_backend` or `+avx512ifma` / `target-cpu=native` flags.
@@ -165,7 +165,7 @@ The repository currently tracks zero Git submodules (`.gitmodules` is absent and
 
 CI runs a parallel `lint` job pinning:
 
-- **ShellCheck**: `v0.11.0`
+- **ShellCheck**: `v0.12.0`
 - **actionlint**: `v1.7.12` (run with `shellcheck` on `PATH` so embedded workflow `run:` scripts are checked)
 
 ```bash
@@ -234,7 +234,7 @@ SHORT_SHA="${SHORT_SHA%"$EXPECTED_SUFFIX"}"
 
 ## CI Triggers, Concurrency & Tag Gating
 
-- **Workflow triggers & checks**: `.github/workflows/ci.yml` triggers on `pull_request`, `push` to `develop` and `v*` tags, and a daily `schedule` (`0 6 * * *`), reporting `Lint`, `Security`, plus five distinct build matrix checks: `Build (x86_64-unknown-linux-gnu)`, `Build (x86_64-unknown-linux-musl)`, `Build (aarch64-unknown-linux-musl)`, `Build (aarch64-apple-darwin)`, and `Build (x86_64-pc-windows-msvc)`. Scheduled daily runs skip `Lint` and `Build` and run `Security` (`cargo-deny 0.22.2` + `jq -e` manifest checks) to catch newly disclosed RustSec advisories and expired waivers, while `.github/dependabot.yml` opens weekly `cargo` and `github-actions` update pull requests.
+- **Workflow triggers & checks**: `.github/workflows/ci.yml` triggers on `pull_request`, `push` to `develop` and `v*` tags, and a daily `schedule` (`0 6 * * *`), reporting `Lint`, `Security`, plus five distinct build matrix checks: `Build (x86_64-unknown-linux-gnu)`, `Build (x86_64-unknown-linux-musl)`, `Build (aarch64-unknown-linux-musl)`, `Build (aarch64-apple-darwin)`, and `Build (x86_64-pc-windows-msvc)`. Scheduled daily runs skip `Lint` and `Build` and run `Security` (`cargo-deny 0.22.3` + `jq -e` manifest checks) to catch newly disclosed RustSec advisories and expired waivers, while `.github/dependabot.yml` opens weekly `cargo` and `github-actions` update pull requests.
 - **Concurrency & release safety**: Superseded `pull_request` runs cancel in progress, while `develop`, `schedule`, and `refs/tags/v*` runs never cancel mid-flight. Archive packaging, artifact uploads, build provenance attestation, and GitHub release publishing (`needs: [lint, build, security]`) run only on `refs/tags/v*`.
 - **Least-privilege permissions**: Keep default workflow `permissions` set to `contents: read`, with write/OIDC/attestation permissions scoped strictly to the tag-gated `release` job. Do not introduce `pull_request_target`.
 
