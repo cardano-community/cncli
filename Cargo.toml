@@ -11,7 +11,7 @@ build = "build.rs"
 
 [dependencies]
 bech32 = "0.12.0"
-bincode = "2"
+wincode = { version = "0.6.3", features = ["derive"] }
 pallas-crypto = { version = "1.5.0-rc.3", git = "https://github.com/txpipe/pallas", rev = "9503f534ac6035d9c6377e8b239797e06751dc23" }
 pallas-math = { version = "1.5.0-rc.3", git = "https://github.com/txpipe/pallas", rev = "9503f534ac6035d9c6377e8b239797e06751dc23" }
 pallas-network = { version = "1.5.0-rc.3", git = "https://github.com/txpipe/pallas", rev = "9503f534ac6035d9c6377e8b239797e06751dc23" }
@@ -21,13 +21,16 @@ chrono = "0.4.45"
 chrono-tz = "0.10"
 hex = "0.4"
 minicbor = { version = "0.26.5", features = ["std", "half", "derive"] }
-redb = "2.6.3"
+redb = "5.0.1"
+# Temporary v2 -> v3 file-format upgrader for existing user databases (Path A migration);
+# remove in a future release after operators have upgraded.
+redb2 = { package = "redb", version = "=2.6.4" }
 regex = "1.13.1"
 reqwest = { version = "0.12.28", default-features = false, features = ["blocking", "rustls-tls-webpki-roots", "rustls-tls", "json", "gzip", "deflate"] }
 rusqlite = { version = "0.43.0", features = ["bundled", "fallible_uint"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde-aux = "4.5"
-serde_json = { version = "1.0.151", features = ["arbitrary_precision"] }
+serde_json = { version = "1.0.157", features = ["arbitrary_precision"] }
 dashu-int = "0.4.1"
 clap = { version = "4.6.10", features = ["derive", "env"] }
 rand = "0.10.3"

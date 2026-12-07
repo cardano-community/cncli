@@ -4,16 +4,16 @@ use crate::nodeclient::sync::BlockHeader;
 use pallas_crypto::hash::{Hash, Hasher};
 use pallas_crypto::nonce::generate_rolling_nonce;
 use redb::{
-    Builder, Database, MultimapTableDefinition, MultimapValue, ReadableMultimapTable, ReadableTable, RepairSession,
-    TableDefinition, TableHandle, TypeName, Value,
+    Builder, Database, MultimapTableDefinition, MultimapValue, ReadableDatabase, ReadableMultimapTable, ReadableTable,
+    RepairSession, TableDefinition, TableHandle, TypeName, Value, WriteTransaction,
 };
-use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::io::Read;
 use std::path::Path;
 use thiserror::Error;
 use tracing::info;
 use uuid::Uuid;
+use wincode::config::{Configuration, PREALLOCATION_SIZE_LIMIT_DISABLED};
 
 #[derive(Error, Debug)]
 pub enum Error {
@@ -37,6 +37,9 @@ pub enum Error {
 
     #[error("Redb storage error: {0}")]
     RedbStorage(Box<redb::StorageError>),
+
+    #[error("Redb upgrade error: {0}")]
+    RedbUpgrade(String),
 
     #[error("FromHex error: {0}")]
     FromHex(#[from] hex::FromHexError),
@@ -87,7 +90,7 @@ impl From<redb::StorageError> for Error {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, bincode::Encode, bincode::Decode)]
+#[derive(Debug, Clone, PartialEq, Eq, wincode::SchemaWrite, wincode::SchemaRead)]
 struct ChainRecord<'a> {
     block_number: u64,
     slot_number: u64,
@@ -182,19 +185,25 @@ impl ChainRecordBytes {
     const INLINE_CAP: usize = 1024;
 
     fn encode(value: &ChainRecord<'_>) -> Self {
-        let mut inline_buf = [0u8; Self::INLINE_CAP];
-        match bincode::encode_into_slice(value, &mut inline_buf, bincode::config::legacy()) {
-            Ok(len) => Self {
-                inline_len: len as u16,
+        let encoded_len =
+            usize::try_from(wincode::serialized_size(value).expect("ChainRecord size calculation failed"))
+                .expect("ChainRecord length exceeds usize");
+        if encoded_len <= Self::INLINE_CAP {
+            let mut inline_buf = [0u8; Self::INLINE_CAP];
+            let mut cursor = &mut inline_buf[..encoded_len];
+            wincode::serialize_into(&mut cursor, value).expect("ChainRecord inline encode failed");
+            debug_assert!(cursor.is_empty());
+            Self {
+                inline_len: encoded_len as u16,
                 inline_buf,
                 spilled: None,
-            },
-            Err(bincode::error::EncodeError::UnexpectedEnd) => Self {
+            }
+        } else {
+            Self {
                 inline_len: 0,
-                inline_buf,
-                spilled: Some(bincode::encode_to_vec(value, bincode::config::legacy()).unwrap()),
-            },
-            Err(err) => panic!("ChainRecord encode failed: {err}"),
+                inline_buf: [0u8; Self::INLINE_CAP],
+                spilled: Some(wincode::serialize(value).expect("ChainRecord spill encode failed")),
+            }
         }
     }
 
@@ -238,9 +247,7 @@ impl Value for ChainRecord<'static> {
     {
         #[cfg(test)]
         CHAIN_RECORD_DECODES.with(|count| count.set(count.get() + 1));
-        bincode::borrow_decode_from_slice(data, bincode::config::legacy())
-            .unwrap()
-            .0
+        wincode::deserialize(data).expect("ChainRecord decode failed")
     }
 
     fn as_bytes<'a, 'b: 'a>(value: &'a Self::SelfType<'b>) -> Self::AsBytes<'a>
@@ -256,7 +263,7 @@ impl Value for ChainRecord<'static> {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, bincode::Encode, bincode::Decode)]
+#[derive(Debug, Clone, PartialEq, Eq, wincode::SchemaWrite, wincode::SchemaRead)]
 struct SlotsRecord {
     epoch: u64,
     pool_id: Vec<u8>,
@@ -264,6 +271,9 @@ struct SlotsRecord {
     slots: String,
     hash: Vec<u8>,
 }
+
+const SLOTS_WINCODE_CONFIG: Configuration<true, PREALLOCATION_SIZE_LIMIT_DISABLED> =
+    Configuration::default().with_preallocation_size_limit::<PREALLOCATION_SIZE_LIMIT_DISABLED>();
 
 impl Value for SlotsRecord {
     type SelfType<'a> = Self;
@@ -281,7 +291,7 @@ impl Value for SlotsRecord {
     where
         Self: 'a,
     {
-        bincode::decode_from_slice(data, bincode::config::legacy()).unwrap().0
+        wincode::config::deserialize(data, SLOTS_WINCODE_CONFIG).expect("SlotsRecord decode failed")
     }
 
     fn as_bytes<'a, 'b: 'a>(value: &'a Self::SelfType<'b>) -> Self::AsBytes<'a>
@@ -289,7 +299,7 @@ impl Value for SlotsRecord {
         Self: 'a,
         Self: 'b,
     {
-        bincode::encode_to_vec(value, bincode::config::legacy()).unwrap()
+        wincode::config::serialize(value, SLOTS_WINCODE_CONFIG).expect("SlotsRecord encode failed")
     }
 
     fn type_name() -> TypeName {
@@ -305,7 +315,8 @@ const VERSION_TABLE: TableDefinition<&str, u16> = TableDefinition::new("version"
 const CHAIN_TABLE: TableDefinition<u128, ChainRecord<'static>> = TableDefinition::new("chain");
 const CHAIN_TABLE_SLOT_INDEX: MultimapTableDefinition<u64, u128> = MultimapTableDefinition::new("chain_slot_index");
 const CHAIN_TABLE_HASH_INDEX: MultimapTableDefinition<&[u8], u128> = MultimapTableDefinition::new("chain_hash_index");
-const CHAIN_ACTIVE_BLOCK_INDEX: TableDefinition<u64, (u64, &[u8])> = TableDefinition::new("chain_active_block_index");
+const CHAIN_ACTIVE_BLOCK_INDEX: TableDefinition<u64, (u64, [u8; 32])> =
+    TableDefinition::new("chain_active_block_index");
 const SLOTS_TABLE: TableDefinition<u128, SlotsRecord> = TableDefinition::new("slots");
 const SLOTS_TABLE_POOL_ID_EPOCH_INDEX: TableDefinition<&[u8], u128> = TableDefinition::new("slots_pool_id_epoch_index");
 
@@ -321,12 +332,39 @@ pub struct RedbBlockStore {
 }
 
 impl RedbBlockStore {
-    const DB_VERSION: u16 = 2;
+    const DB_VERSION: u16 = 3;
+
+    fn upgrade_v2_file(db_path: &Path) -> Result<(), Error> {
+        let mut legacy_db = redb2::Builder::new()
+            .set_repair_callback(|session| {
+                info!("Redb v2 Repair progress: {:?}", session.progress());
+            })
+            .open(db_path)
+            .map_err(|err| Error::RedbUpgrade(format!("Failed to open redb v2 database: {err}")))?;
+        legacy_db
+            .upgrade()
+            .map_err(|err| Error::RedbUpgrade(format!("Failed to upgrade redb v2 to v3: {err}")))?;
+        Ok(())
+    }
 
     pub fn new(db_path: &Path) -> Result<Self, Error> {
-        let db = Builder::new()
+        let db = match Builder::new()
             .set_repair_callback(Self::repair_callback)
-            .create(db_path)?;
+            .create(db_path)
+        {
+            Ok(db) => db,
+            Err(redb::DatabaseError::UpgradeRequired(2)) => {
+                info!(
+                    "Upgrading redb database {} from file format v2 to v3...",
+                    db_path.display()
+                );
+                Self::upgrade_v2_file(db_path)?;
+                Builder::new()
+                    .set_repair_callback(Self::repair_callback)
+                    .open(db_path)?
+            }
+            Err(err) => return Err(err.into()),
+        };
         Self::migrate(&db)?;
         Ok(Self { db })
     }
@@ -334,6 +372,42 @@ impl RedbBlockStore {
     pub fn repair_callback(session: &mut RepairSession) {
         let progress = session.progress();
         info!("Redb Repair progress: {:?}", progress);
+    }
+
+    fn backfill_active_block_index(write_tx: &WriteTransaction) -> Result<(u64, u64), Error> {
+        let chain_table = write_tx.open_table(CHAIN_TABLE)?;
+        let mut active_block_index = write_tx.open_table(CHAIN_ACTIVE_BLOCK_INDEX)?;
+        while active_block_index.pop_first()?.is_some() {}
+        let mut scanned: u64 = 0;
+        let mut active_count: u64 = 0;
+        for entry in chain_table.iter()? {
+            let (_, record) = entry?;
+            let record = record.value();
+            scanned += 1;
+            if !record.orphaned {
+                let hash: [u8; 32] = record
+                    .hash
+                    .as_ref()
+                    .try_into()
+                    .map_err(|_| Error::DataIntegrity("Active block hash must be 32 bytes".into()))?;
+                if active_block_index
+                    .insert(record.block_number, (record.slot_number, hash))?
+                    .is_some()
+                {
+                    return Err(Error::DataIntegrity(
+                        "Multiple active blocks at one block number".into(),
+                    ));
+                }
+                active_count += 1;
+            }
+            if scanned.is_multiple_of(100_000) {
+                info!(
+                    "Backfilled {} active blocks ({} chain records scanned)...",
+                    active_count, scanned
+                );
+            }
+        }
+        Ok((active_count, scanned))
     }
 
     fn migrate(db: &Database) -> Result<(), Error> {
@@ -377,41 +451,23 @@ impl RedbBlockStore {
                     write_tx.open_table(SLOTS_TABLE)?;
                     write_tx.open_table(SLOTS_TABLE_POOL_ID_EPOCH_INDEX)?;
                 }
-                if current_version < 2 {
-                    info!(
-                        "Migrating database from version {} to 2 (backfilling active block index)...",
-                        current_version
-                    );
-                    let chain_table = write_tx.open_table(CHAIN_TABLE)?;
-                    let mut active_block_index = write_tx.open_table(CHAIN_ACTIVE_BLOCK_INDEX)?;
-                    while active_block_index.pop_first()?.is_some() {}
-                    let mut scanned: u64 = 0;
-                    let mut active_count: u64 = 0;
-                    for entry in chain_table.iter()? {
-                        let (_, record) = entry?;
-                        let record = record.value();
-                        scanned += 1;
-                        if !record.orphaned {
-                            if active_block_index
-                                .insert(record.block_number, (record.slot_number, record.hash.as_ref()))?
-                                .is_some()
-                            {
-                                return Err(Error::DataIntegrity(
-                                    "Multiple active blocks at one block number".into(),
-                                ));
-                            }
-                            active_count += 1;
-                        }
-                        if scanned.is_multiple_of(100_000) {
-                            info!(
-                                "Backfilled {} active blocks ({} chain records scanned)...",
-                                active_count, scanned
-                            );
-                        }
+                if current_version < 3 {
+                    if current_version == 2 {
+                        // Drop any pre-v3 variable-width `(u64, &[u8])` active block index table
+                        // by name before recreating and backfilling the fixed-width `(u64, [u8; 32])` index.
+                        write_tx.delete_table(CHAIN_ACTIVE_BLOCK_INDEX)?;
                     }
                     info!(
-                        "Migrated database to version 2 ({} active blocks indexed from {} records).",
-                        active_count, scanned
+                        "Migrating database from version {} to {} (backfilling active block index)...",
+                        current_version,
+                        Self::DB_VERSION
+                    );
+                    let (active_count, scanned) = Self::backfill_active_block_index(&write_tx)?;
+                    info!(
+                        "Migrated database to version {} ({} active blocks indexed from {} records).",
+                        Self::DB_VERSION,
+                        active_count,
+                        scanned
                     );
                 }
                 let mut version_table = write_tx.open_table(VERSION_TABLE)?;
@@ -453,7 +509,7 @@ impl RedbBlockStore {
             let mut has_active_chain = false;
             let mut to_update: Vec<(u128, ChainRecord<'static>)> = Vec::new();
             // Walk only the active suffix and predecessor, in chain (slot) order.
-            let mut slots = chain_table_slot_index.range::<u64>(..)?;
+            let mut slots = chain_table_slot_index.range(..)?;
             while let Some(entry) = slots.next_back() {
                 let (slot, keys) = entry?;
                 let mut active = None;
@@ -519,7 +575,7 @@ impl RedbBlockStore {
                 chain_table.insert(key, &chain_record)?;
                 chain_table_slot_index.insert(block.slot_number, key)?;
                 chain_table_hash_index.insert(block.hash.as_slice(), key)?;
-                chain_active_block_index.insert(block.block_number, (block.slot_number, block.hash.as_slice()))?;
+                chain_active_block_index.insert(block.block_number, (block.slot_number, block.hash))?;
 
                 prev_eta_v = eta_v;
             }
@@ -569,7 +625,7 @@ impl RedbBlockStore {
             match point {
                 Point::Specific(slot, _) => {
                     let index = write_tx.open_multimap_table(CHAIN_TABLE_SLOT_INDEX)?;
-                    let slots = index.range::<u64>((std::ops::Bound::Excluded(*slot), std::ops::Bound::Unbounded))?;
+                    let slots = index.range((std::ops::Bound::Excluded(*slot), std::ops::Bound::Unbounded))?;
                     for entry in slots {
                         let (slot, keys) = entry?;
                         let mut active = None;
@@ -622,7 +678,7 @@ impl RedbBlockStore {
         let read_tx = self.db.begin_read()?;
         let chain_table = read_tx.open_table(CHAIN_TABLE)?;
         let index = read_tx.open_multimap_table(CHAIN_TABLE_SLOT_INDEX)?;
-        let mut chain_iter = index.range::<u64>(..)?;
+        let mut chain_iter = index.range(..)?;
         let mut blocks: Vec<(u64, Vec<u8>)> = Vec::new();
         while let Some(record) = chain_iter.next_back() {
             let (slot, keys) = record?;
@@ -763,12 +819,11 @@ impl RedbBlockStore {
             let (lower, upper) =
                 Self::lowercase_hex_prefix_bounds(hash_start).expect("validated 1..64 lowercase hex prefix");
             let range = match upper.as_deref() {
-                Some(upper_bytes) => hash_index.range::<&[u8]>((
+                Some(upper_bytes) => hash_index.range((
                     std::ops::Bound::Included(lower.as_slice()),
                     std::ops::Bound::Excluded(upper_bytes),
                 ))?,
-                None => hash_index
-                    .range::<&[u8]>((std::ops::Bound::Included(lower.as_slice()), std::ops::Bound::Unbounded))?,
+                None => hash_index.range((std::ops::Bound::Included(lower.as_slice()), std::ops::Bound::Unbounded))?,
             };
             let mut best: Option<(u128, Vec<u8>)> = None;
             for entry in range {
@@ -817,7 +872,7 @@ impl RedbBlockStore {
         let read_tx = self.db.begin_read()?;
         let chain_table = read_tx.open_table(CHAIN_TABLE)?;
         let index = read_tx.open_multimap_table(CHAIN_TABLE_SLOT_INDEX)?;
-        let mut iter = index.range::<u64>(..)?;
+        let mut iter = index.range(..)?;
         while let Some(entry) = iter.next_back() {
             let (slot, keys) = entry?;
             if Self::active_at_slot(&chain_table, keys, slot.value())?.is_some() {
@@ -884,9 +939,10 @@ impl RedbBlockStore {
         let read_tx = self.db.begin_read()?;
         let slots_key = {
             let slots_table_pool_id_epoch_index = read_tx.open_table(SLOTS_TABLE_POOL_ID_EPOCH_INDEX)?;
-            slots_table_pool_id_epoch_index
+            let found = slots_table_pool_id_epoch_index
                 .get(index_key.as_slice())?
-                .map(|key| key.value())
+                .map(|key| key.value());
+            found
         };
 
         let write_tx = self.db.begin_write()?;
@@ -955,10 +1011,10 @@ impl RedbBlockStore {
 
         let read_tx = self.db.begin_read()?;
         let slots_table_pool_id_epoch_index = read_tx.open_table(SLOTS_TABLE_POOL_ID_EPOCH_INDEX)?;
-        if let Some(slots_key) = slots_table_pool_id_epoch_index
+        let slots_key = slots_table_pool_id_epoch_index
             .get(index_key.as_slice())?
-            .map(|key| key.value())
-        {
+            .map(|key| key.value());
+        if let Some(slots_key) = slots_key {
             let slots_table = read_tx.open_table(SLOTS_TABLE)?;
             let slots_record = slots_table
                 .get(slots_key)?
@@ -1009,7 +1065,7 @@ impl RedbBlockStore {
                 };
                 chain_table.insert(key, &record).unwrap();
                 slot_index.insert(slot, key).unwrap();
-                active_index.insert(number, (slot, hash.as_slice())).unwrap();
+                active_index.insert(number, (slot, hash)).unwrap();
             }
         }
         write_tx.commit().unwrap();
@@ -1085,7 +1141,7 @@ pub(crate) fn encode_header_chain_record_for_test(block: &BlockHeader, prev_eta_
 #[cfg(test)]
 mod tests {
     use super::*;
-    use redb::{backends::FileBackend, StorageBackend};
+    use redb::{backends::FileBackend, BackendError, StorageBackend};
     use std::io;
     use std::path::PathBuf;
     use std::sync::{
@@ -1162,23 +1218,26 @@ mod tests {
     }
 
     impl StorageBackend for FailingBackend {
-        fn len(&self) -> io::Result<u64> {
+        fn len(&self) -> Result<u64, BackendError> {
             self.inner.len()
         }
-        fn read(&self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
-            self.inner.read(offset, len)
+        fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), BackendError> {
+            self.inner.read(offset, out)
         }
-        fn set_len(&self, len: u64) -> io::Result<()> {
+        fn set_len(&self, len: u64) -> Result<(), BackendError> {
             self.inner.set_len(len)
         }
-        fn sync_data(&self, eventual: bool) -> io::Result<()> {
-            self.inner.sync_data(eventual)
+        fn sync_data(&self) -> Result<(), BackendError> {
+            self.inner.sync_data()
         }
-        fn write(&self, offset: u64, data: &[u8]) -> io::Result<()> {
+        fn write(&self, offset: u64, data: &[u8]) -> Result<(), BackendError> {
             if self.armed.load(Ordering::SeqCst) {
-                return Err(io::Error::other("injected write failure"));
+                return Err(BackendError::Io(io::Error::other("injected write failure")));
             }
             self.inner.write(offset, data)
+        }
+        fn close(&self) -> Result<(), BackendError> {
+            self.inner.close()
         }
     }
 
@@ -1194,7 +1253,7 @@ mod tests {
         let armed = Arc::new(AtomicBool::new(false));
         let db = Builder::new()
             .create_with_backend(FailingBackend {
-                inner: FileBackend::new(file).unwrap(),
+                inner: FileBackend::new(file),
                 armed: armed.clone(),
             })
             .unwrap();
@@ -1419,7 +1478,8 @@ mod tests {
 
     #[test]
     fn future_and_missing_schema_metadata_fail_closed() {
-        for metadata in [Some(3), None] {
+        let future_version = RedbBlockStore::DB_VERSION + 1;
+        for metadata in [Some(future_version), None] {
             let fixture = Fixture::new();
             let mut store = RedbBlockStore::new(&fixture.path()).unwrap();
             store.redb_save_block(&[header(1, 10, 1, 0)], &"00".repeat(32)).unwrap();
@@ -1437,9 +1497,10 @@ mod tests {
             drop(store);
             let result = RedbBlockStore::new(&fixture.path());
             match metadata {
-                Some(3) => assert!(matches!(
+                Some(v) if v == future_version => assert!(matches!(
                     result,
-                    Err(Error::UnsupportedSchemaVersion { found: 3, supported: 2 })
+                    Err(Error::UnsupportedSchemaVersion { found, supported })
+                        if found == future_version && supported == RedbBlockStore::DB_VERSION
                 )),
                 None => assert!(matches!(result, Err(Error::DataIntegrity(_)))),
                 _ => unreachable!(),
@@ -1576,7 +1637,7 @@ mod tests {
         let armed = Arc::new(AtomicBool::new(false));
         let failing_db = Builder::new()
             .create_with_backend(FailingBackend {
-                inner: FileBackend::new(file).unwrap(),
+                inner: FileBackend::new(file),
                 armed: Arc::clone(&armed),
             })
             .unwrap();
@@ -1779,7 +1840,7 @@ mod tests {
                     };
                     chain_table.insert(key, &record).unwrap();
                     slot_index.insert(slot, key).unwrap();
-                    active_index.insert(number, (slot, hash.as_slice())).unwrap();
+                    active_index.insert(number, (slot, hash)).unwrap();
                 }
                 // Insert an orphaned record above tip to verify it is never returned or decoded.
                 let orphan_key = (BLOCKS + 1) as u128;
@@ -2016,40 +2077,66 @@ mod tests {
         }
     }
 
+    fn encode_bincode_legacy_chain_record(record: &ChainRecord<'_>) -> Vec<u8> {
+        fn push_u64(buf: &mut Vec<u8>, v: u64) {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        fn push_bytes(buf: &mut Vec<u8>, b: &[u8]) {
+            push_u64(buf, b.len() as u64);
+            buf.extend_from_slice(b);
+        }
+        let mut out = Vec::new();
+        push_u64(&mut out, record.block_number);
+        push_u64(&mut out, record.slot_number);
+        push_bytes(&mut out, record.hash.as_ref());
+        push_bytes(&mut out, record.prev_hash.as_ref());
+        push_bytes(&mut out, record.pool_id.as_ref());
+        push_bytes(&mut out, record.eta_v.as_ref());
+        push_bytes(&mut out, record.node_vkey.as_ref());
+        push_bytes(&mut out, record.node_vrf_vkey.as_ref());
+        push_bytes(&mut out, record.block_vrf_0.as_ref());
+        push_bytes(&mut out, record.block_vrf_1.as_ref());
+        push_bytes(&mut out, record.eta_vrf_0.as_ref());
+        push_bytes(&mut out, record.eta_vrf_1.as_ref());
+        push_bytes(&mut out, record.leader_vrf_0.as_ref());
+        push_bytes(&mut out, record.leader_vrf_1.as_ref());
+        push_u64(&mut out, record.block_size);
+        push_bytes(&mut out, record.block_body_hash.as_ref());
+        push_bytes(&mut out, record.pool_opcert.as_ref());
+        push_u64(&mut out, record.unknown_0);
+        push_u64(&mut out, record.unknown_1);
+        push_bytes(&mut out, record.unknown_2.as_ref());
+        push_u64(&mut out, record.protocol_major_version);
+        push_u64(&mut out, record.protocol_minor_version);
+        out.push(u8::from(record.orphaned));
+        out
+    }
+
+    fn encode_bincode_legacy_slots_record(record: &SlotsRecord) -> Vec<u8> {
+        fn push_u64(buf: &mut Vec<u8>, v: u64) {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        fn push_bytes(buf: &mut Vec<u8>, b: &[u8]) {
+            push_u64(buf, b.len() as u64);
+            buf.extend_from_slice(b);
+        }
+        let mut out = Vec::new();
+        push_u64(&mut out, record.epoch);
+        push_bytes(&mut out, &record.pool_id);
+        push_u64(&mut out, record.slot_qty);
+        push_bytes(&mut out, record.slots.as_bytes());
+        push_bytes(&mut out, &record.hash);
+        out
+    }
+
     #[test]
     fn borrowed_chain_record_matches_legacy_vec_bincode_bytes_and_roundtrips_cleanly() {
-        #[derive(Debug, Clone, PartialEq, Eq, bincode::Encode, bincode::Decode)]
-        struct LegacyOwnedChainRecord {
-            block_number: u64,
-            slot_number: u64,
-            hash: Vec<u8>,
-            prev_hash: Vec<u8>,
-            pool_id: Vec<u8>,
-            eta_v: Vec<u8>,
-            node_vkey: Vec<u8>,
-            node_vrf_vkey: Vec<u8>,
-            block_vrf_0: Vec<u8>,
-            block_vrf_1: Vec<u8>,
-            eta_vrf_0: Vec<u8>,
-            eta_vrf_1: Vec<u8>,
-            leader_vrf_0: Vec<u8>,
-            leader_vrf_1: Vec<u8>,
-            block_size: u64,
-            block_body_hash: Vec<u8>,
-            pool_opcert: Vec<u8>,
-            unknown_0: u64,
-            unknown_1: u64,
-            unknown_2: Vec<u8>,
-            protocol_major_version: u64,
-            protocol_minor_version: u64,
-            orphaned: bool,
-        }
-
-        assert_eq!(RedbBlockStore::DB_VERSION, 2);
+        assert_eq!(RedbBlockStore::DB_VERSION, 3);
         assert_eq!(
             <ChainRecord<'static> as Value>::type_name(),
             TypeName::new("ChainRecord")
         );
+        assert_eq!(<SlotsRecord as Value>::type_name(), TypeName::new("SlotsRecord"));
 
         let oversized = vec![0xee; 1200];
         for (idx, unknown_2_slice) in [[0xaa; 64].as_slice(), &[][..], oversized.as_slice()]
@@ -2097,33 +2184,7 @@ mod tests {
                 orphaned: idx == 2,
             };
 
-            let legacy = LegacyOwnedChainRecord {
-                block_number: borrowed.block_number,
-                slot_number: borrowed.slot_number,
-                hash: hash.to_vec(),
-                prev_hash: prev_hash.to_vec(),
-                pool_id: pool_id.to_vec(),
-                eta_v: eta_v.to_vec(),
-                node_vkey: node_vkey.to_vec(),
-                node_vrf_vkey: node_vrf_vkey.to_vec(),
-                block_vrf_0: block_vrf_0.to_vec(),
-                block_vrf_1: block_vrf_1.to_vec(),
-                eta_vrf_0: eta_vrf_0.to_vec(),
-                eta_vrf_1: eta_vrf_1.to_vec(),
-                leader_vrf_0: leader_vrf_0.to_vec(),
-                leader_vrf_1: leader_vrf_1.to_vec(),
-                block_size: borrowed.block_size,
-                block_body_hash: block_body_hash.to_vec(),
-                pool_opcert: pool_opcert.to_vec(),
-                unknown_0: borrowed.unknown_0,
-                unknown_1: borrowed.unknown_1,
-                unknown_2: unknown_2_slice.to_vec(),
-                protocol_major_version: borrowed.protocol_major_version,
-                protocol_minor_version: borrowed.protocol_minor_version,
-                orphaned: borrowed.orphaned,
-            };
-
-            let legacy_bytes = bincode::encode_to_vec(&legacy, bincode::config::legacy()).unwrap();
+            let legacy_bytes = encode_bincode_legacy_chain_record(&borrowed);
             let encoded = <ChainRecord<'static> as Value>::as_bytes(&borrowed);
             if idx < 2 {
                 assert!(!encoded.is_spilled());
@@ -2131,11 +2192,6 @@ mod tests {
                 assert!(encoded.is_spilled());
             }
             assert_eq!(encoded.as_ref(), legacy_bytes.as_slice());
-
-            let (decoded_legacy, legacy_read): (LegacyOwnedChainRecord, usize) =
-                bincode::decode_from_slice(encoded.as_ref(), bincode::config::legacy()).unwrap();
-            assert_eq!(legacy_read, legacy_bytes.len());
-            assert_eq!(decoded_legacy, legacy);
 
             let decoded_from_legacy = <ChainRecord<'static> as Value>::from_bytes(&legacy_bytes);
             assert_eq!(decoded_from_legacy, borrowed);
@@ -2154,6 +2210,18 @@ mod tests {
             let guard = table.get(idx as u128 + 1).unwrap().unwrap();
             assert_eq!(guard.value(), borrowed);
         }
+
+        let slots = SlotsRecord {
+            epoch: 512,
+            pool_id: vec![0xaa; 28],
+            slot_qty: 42,
+            slots: "[100,200,300]".to_string(),
+            hash: vec![0xbb; 32],
+        };
+        let legacy_slots_bytes = encode_bincode_legacy_slots_record(&slots);
+        let encoded_slots = <SlotsRecord as Value>::as_bytes(&slots);
+        assert_eq!(encoded_slots, legacy_slots_bytes);
+        assert_eq!(<SlotsRecord as Value>::from_bytes(&legacy_slots_bytes), slots);
     }
 
     #[test]
@@ -2338,5 +2406,309 @@ mod tests {
         assert_eq!(saved.block_number, 1);
         assert_eq!(saved.slot_number, 20);
         assert!(!saved.orphaned);
+    }
+
+    #[test]
+    fn redb2_file_format_v2_and_schema_v2_upgrade_automatically_to_redb5_v3() {
+        use pallas_network::miniprotocols::Point;
+
+        #[derive(Debug)]
+        struct RawLegacyChainRecord;
+        impl redb2::Value for RawLegacyChainRecord {
+            type SelfType<'a> = Vec<u8>;
+            type AsBytes<'a>
+                = Vec<u8>
+            where
+                Self: 'a;
+            fn fixed_width() -> Option<usize> {
+                None
+            }
+            fn from_bytes<'a>(data: &'a [u8]) -> Self::SelfType<'a>
+            where
+                Self: 'a,
+            {
+                data.to_vec()
+            }
+            fn as_bytes<'a, 'b: 'a>(value: &'a Self::SelfType<'b>) -> Self::AsBytes<'a>
+            where
+                Self: 'a,
+                Self: 'b,
+            {
+                value.clone()
+            }
+            fn type_name() -> redb2::TypeName {
+                redb2::TypeName::new("ChainRecord")
+            }
+        }
+
+        #[derive(Debug)]
+        struct RawLegacySlotsRecord;
+        impl redb2::Value for RawLegacySlotsRecord {
+            type SelfType<'a> = Vec<u8>;
+            type AsBytes<'a>
+                = Vec<u8>
+            where
+                Self: 'a;
+            fn fixed_width() -> Option<usize> {
+                None
+            }
+            fn from_bytes<'a>(data: &'a [u8]) -> Self::SelfType<'a>
+            where
+                Self: 'a,
+            {
+                data.to_vec()
+            }
+            fn as_bytes<'a, 'b: 'a>(value: &'a Self::SelfType<'b>) -> Self::AsBytes<'a>
+            where
+                Self: 'a,
+                Self: 'b,
+            {
+                value.clone()
+            }
+            fn type_name() -> redb2::TypeName {
+                redb2::TypeName::new("SlotsRecord")
+            }
+        }
+
+        let v2_version_table: redb2::TableDefinition<&str, u16> = redb2::TableDefinition::new("version");
+        let v2_chain_table: redb2::TableDefinition<u128, RawLegacyChainRecord> = redb2::TableDefinition::new("chain");
+        let v2_slot_index: redb2::MultimapTableDefinition<u64, u128> =
+            redb2::MultimapTableDefinition::new("chain_slot_index");
+        let v2_hash_index: redb2::MultimapTableDefinition<&[u8], u128> =
+            redb2::MultimapTableDefinition::new("chain_hash_index");
+        let v2_active_index: redb2::TableDefinition<u64, (u64, &[u8])> =
+            redb2::TableDefinition::new("chain_active_block_index");
+        let v2_slots_table: redb2::TableDefinition<u128, RawLegacySlotsRecord> = redb2::TableDefinition::new("slots");
+        let v2_slots_index: redb2::TableDefinition<&[u8], u128> =
+            redb2::TableDefinition::new("slots_pool_id_epoch_index");
+
+        let genesis = "00".repeat(32);
+        let genesis_hash = Hash::from([0u8; 32]);
+        let h1 = header(1, 10, 1, 0);
+        let h2_orphan = header(2, 20, 2, 1);
+        let h2_active = header(2, 25, 12, 1);
+        let pool_id = Hasher::<224>::hash(h1.node_vkey.as_slice());
+        let eta_v_1 = generate_rolling_nonce(genesis_hash, h1.eta_vrf_0.as_slice());
+        let eta_v_2_orphan = generate_rolling_nonce(eta_v_1, h2_orphan.eta_vrf_0.as_slice());
+        let eta_v_2_active = generate_rolling_nonce(eta_v_1, h2_active.eta_vrf_0.as_slice());
+
+        let r1 = ChainRecord::from_block(&h1, pool_id.as_slice(), eta_v_1.as_slice());
+        let mut r2_orphan = ChainRecord::from_block(&h2_orphan, pool_id.as_slice(), eta_v_2_orphan.as_slice());
+        r2_orphan.orphaned = true;
+        let r2_active = ChainRecord::from_block(&h2_active, pool_id.as_slice(), eta_v_2_active.as_slice());
+
+        let slots_record = SlotsRecord {
+            epoch: 42,
+            pool_id: vec![0x01, 0x02],
+            slot_qty: 3,
+            slots: "[10,20,30]".to_string(),
+            hash: vec![0x0a, 0x0b],
+        };
+        let mut slots_hasher = Hasher::<224>::new();
+        slots_hasher.input(&42_u64.to_be_bytes());
+        slots_hasher.input(&[0x01, 0x02]);
+        let slots_index_key = slots_hasher.finalize();
+
+        for schema_version in [1_u16, 2_u16] {
+            let fixture = Fixture::new();
+            {
+                let legacy_db = redb2::Database::create(fixture.path()).unwrap();
+                let write_tx = legacy_db.begin_write().unwrap();
+                {
+                    let mut chain = write_tx.open_table(v2_chain_table).unwrap();
+                    let mut slot_idx = write_tx.open_multimap_table(v2_slot_index).unwrap();
+                    let mut hash_idx = write_tx.open_multimap_table(v2_hash_index).unwrap();
+                    for (key, rec) in [(1_u128, &r1), (2_u128, &r2_orphan), (3_u128, &r2_active)] {
+                        chain.insert(key, encode_bincode_legacy_chain_record(rec)).unwrap();
+                        slot_idx.insert(rec.slot_number, key).unwrap();
+                        hash_idx.insert(rec.hash.as_ref(), key).unwrap();
+                    }
+                    if schema_version == 2 {
+                        let mut active_idx = write_tx.open_table(v2_active_index).unwrap();
+                        active_idx.insert(1, (10, r1.hash.as_ref())).unwrap();
+                        active_idx.insert(2, (25, r2_active.hash.as_ref())).unwrap();
+                    }
+                    let mut slots = write_tx.open_table(v2_slots_table).unwrap();
+                    let mut slots_idx = write_tx.open_table(v2_slots_index).unwrap();
+                    slots
+                        .insert(100_u128, encode_bincode_legacy_slots_record(&slots_record))
+                        .unwrap();
+                    slots_idx.insert(slots_index_key.as_slice(), 100_u128).unwrap();
+
+                    write_tx
+                        .open_table(v2_version_table)
+                        .unwrap()
+                        .insert("version", schema_version)
+                        .unwrap();
+                }
+                write_tx.commit().unwrap();
+
+                // Exercise a second v2 transaction (matching multi-batch `cncli sync`) before closing.
+                let write_tx2 = legacy_db.begin_write().unwrap();
+                {
+                    write_tx2
+                        .open_table(v2_version_table)
+                        .unwrap()
+                        .insert("version", schema_version)
+                        .unwrap();
+                }
+                write_tx2.commit().unwrap();
+            }
+
+            // Confirm redb 5.0.1 rejects the raw v2 file before RedbBlockStore::new upgrades it.
+            assert!(matches!(
+                Database::open(fixture.path()),
+                Err(redb::DatabaseError::UpgradeRequired(2))
+            ));
+
+            // Path A: RedbBlockStore::new upgrades v2 -> v3 and migrates schema to version 3.
+            let mut store = RedbBlockStore::new(&fixture.path()).unwrap();
+            {
+                let read_tx = store.db.begin_read().unwrap();
+                assert_eq!(
+                    read_tx
+                        .open_table(VERSION_TABLE)
+                        .unwrap()
+                        .get("version")
+                        .unwrap()
+                        .unwrap()
+                        .value(),
+                    RedbBlockStore::DB_VERSION
+                );
+            }
+            assert_eq!(
+                active_index_entries(&store),
+                vec![(1, 10, vec![1; 32]), (2, 25, vec![12; 32])]
+            );
+            assert_eq!(active_index_entries(&store), active_chain_table_entries(&store));
+            assert_eq!(
+                store.redb_load_intersect_blocks().unwrap(),
+                vec![(25, vec![12; 32]), (10, vec![1; 32])]
+            );
+            assert!(
+                store
+                    .redb_find_block_by_hash(&hex::encode([2; 32]))
+                    .unwrap()
+                    .unwrap()
+                    .orphaned
+            );
+            assert_eq!(store.redb_get_current_slots(42, "0102").unwrap(), (3, "0a0b".into()));
+            assert_eq!(
+                store.redb_get_previous_slots(42, "0102").unwrap(),
+                Some("[10,20,30]".into())
+            );
+
+            // Verify writes and rollbacks continue working on the upgraded redb 5 database.
+            store.redb_save_block(&[header(3, 35, 13, 12)], &genesis).unwrap();
+            assert_eq!(
+                active_index_entries(&store),
+                vec![(1, 10, vec![1; 32]), (2, 25, vec![12; 32]), (3, 35, vec![13; 32])]
+            );
+            store.redb_rollback_to(&Point::Specific(25, vec![12; 32])).unwrap();
+            assert_eq!(
+                active_index_entries(&store),
+                vec![(1, 10, vec![1; 32]), (2, 25, vec![12; 32])]
+            );
+        }
+    }
+
+    #[test]
+    fn v2_to_v3_migration_rolls_back_atomically_on_write_failure() {
+        #[derive(Debug)]
+        struct RawLegacyChainRecord;
+        impl redb2::Value for RawLegacyChainRecord {
+            type SelfType<'a> = Vec<u8>;
+            type AsBytes<'a>
+                = Vec<u8>
+            where
+                Self: 'a;
+            fn fixed_width() -> Option<usize> {
+                None
+            }
+            fn from_bytes<'a>(data: &'a [u8]) -> Self::SelfType<'a>
+            where
+                Self: 'a,
+            {
+                data.to_vec()
+            }
+            fn as_bytes<'a, 'b: 'a>(value: &'a Self::SelfType<'b>) -> Self::AsBytes<'a>
+            where
+                Self: 'a,
+                Self: 'b,
+            {
+                value.clone()
+            }
+            fn type_name() -> redb2::TypeName {
+                redb2::TypeName::new("ChainRecord")
+            }
+        }
+
+        let fixture = Fixture::new();
+        // Build a v3-file-format database at schema version 2 with legacy slice-tuple index + CHAIN_TABLE.
+        {
+            let mut legacy_db = redb2::Database::create(fixture.path()).unwrap();
+            let write_tx = legacy_db.begin_write().unwrap();
+            {
+                let v2_version: redb2::TableDefinition<&str, u16> = redb2::TableDefinition::new("version");
+                let v2_chain: redb2::TableDefinition<u128, RawLegacyChainRecord> = redb2::TableDefinition::new("chain");
+                let v2_active: redb2::TableDefinition<u64, (u64, &[u8])> =
+                    redb2::TableDefinition::new("chain_active_block_index");
+                let h1 = header(1, 10, 1, 0);
+                let rec = ChainRecord::from_block(&h1, &[0u8; 28], &[0u8; 32]);
+                write_tx
+                    .open_table(v2_chain)
+                    .unwrap()
+                    .insert(1, encode_bincode_legacy_chain_record(&rec))
+                    .unwrap();
+                write_tx
+                    .open_table(v2_active)
+                    .unwrap()
+                    .insert(1, (10, &[1u8; 32][..]))
+                    .unwrap();
+                write_tx.open_table(v2_version).unwrap().insert("version", 2).unwrap();
+            }
+            write_tx.commit().unwrap();
+            assert!(legacy_db.upgrade().unwrap());
+        }
+
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(fixture.path())
+            .unwrap();
+        let armed = Arc::new(AtomicBool::new(false));
+        let failing_db = Builder::new()
+            .create_with_backend(FailingBackend {
+                inner: FileBackend::new(file),
+                armed: Arc::clone(&armed),
+            })
+            .unwrap();
+        armed.store(true, Ordering::SeqCst);
+        assert!(RedbBlockStore::migrate(&failing_db).is_err());
+        drop(failing_db);
+
+        // Version remains 2 and legacy table remains untouched (still triggers TypeMismatch on new definition).
+        {
+            let raw_db = Database::open(fixture.path()).unwrap();
+            let read_tx = raw_db.begin_read().unwrap();
+            assert_eq!(
+                read_tx
+                    .open_table(VERSION_TABLE)
+                    .unwrap()
+                    .get("version")
+                    .unwrap()
+                    .unwrap()
+                    .value(),
+                2
+            );
+            assert!(matches!(
+                read_tx.open_table(CHAIN_ACTIVE_BLOCK_INDEX),
+                Err(redb::TableError::TableTypeMismatch(_))
+            ));
+        }
+
+        // Subsequent open migrates cleanly to version 3 by dropping legacy index and backfilling from CHAIN_TABLE.
+        let store = RedbBlockStore::new(&fixture.path()).unwrap();
+        assert_eq!(active_index_entries(&store), vec![(1, 10, vec![1; 32])]);
     }
 }
