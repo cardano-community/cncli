@@ -280,7 +280,7 @@ dependencies = [
  "chrono-tz",
  "clap",
  "curve25519-dalek 3.2.0 (git+https://github.com/txpipe/curve25519-dalek?rev=70a36f41cfc3fbb7357ec3062201b911787decba)",
- "dashu-int",
+ "dashu-int 0.6.2",
  "hex",
  "minicbor",
  "pallas-crypto",
@@ -494,16 +494,38 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "993b95dc1b248e3f5747dcb017a41d6e75853a2e5ee4504f7d537c5b8dffdae4"
 
 [[package]]
+name = "dashu-base"
+version = "0.6.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8b6683aa09e806b01f80e106d54304e6e2cfa8d435761765ee6bedbf4f1c0d38"
+dependencies = [
+ "num-modular",
+]
+
+[[package]]
 name = "dashu-int"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "49c05a0d5cb0b39fcc87c46432fdac24b90dce239857c7f6b798be4ffc3c42c6"
 dependencies = [
  "cfg-if",
- "dashu-base",
+ "dashu-base 0.4.3",
  "num-modular",
  "num-order",
  "rustversion",
+ "static_assertions",
+]
+
+[[package]]
+name = "dashu-int"
+version = "0.6.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "64a0490b40a6a3f6427970035f17f76fd59c01d3cd9f9140809672863a0d64c8"
+dependencies = [
+ "cfg-if",
+ "dashu-base 0.6.2",
+ "num-modular",
+ "num-order",
  "static_assertions",
 ]
 
@@ -1234,8 +1256,8 @@ name = "pallas-math"
 version = "1.5.0-rc.3"
 source = "git+https://github.com/txpipe/pallas?rev=9503f534ac6035d9c6377e8b239797e06751dc23#9503f534ac6035d9c6377e8b239797e06751dc23"
 dependencies = [
- "dashu-base",
- "dashu-int",
+ "dashu-base 0.4.3",
+ "dashu-int 0.4.3",
  "regex",
  "thiserror 2.0.21",
 ]
