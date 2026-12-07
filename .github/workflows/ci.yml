@@ -883,7 +883,7 @@ jobs:
 
       - name: Upload Artifacts
         if: startsWith(github.ref, 'refs/tags/v')
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ${{ steps.package.outputs.PKG_NAME }}
           if-no-files-found: error
@@ -1302,7 +1302,7 @@ jobs:
           fi
 
       - name: Upload verified release set
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: cncli-verified-release
           if-no-files-found: error
