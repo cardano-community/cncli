@@ -411,7 +411,7 @@ mod tests {
             pool_id.into(),
             SECRET.into(),
             node_version,
-            reqwest::Client::builder()
+            crate::http_client_builder()
                 .no_proxy()
                 .timeout(Duration::from_secs(5))
                 .build()

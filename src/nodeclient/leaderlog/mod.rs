@@ -862,7 +862,7 @@ pub(crate) fn send_slots(
     let previous_epoch = epoch
         .checked_sub(1)
         .ok_or_else(|| Error::Leaderlog("No previous epoch available".to_string()))?;
-    let client = reqwest::blocking::Client::builder()
+    let client = crate::blocking_http_client_builder()
         .user_agent(crate::APP_USER_AGENT)
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(15))
@@ -1402,7 +1402,7 @@ mod tests {
                 prev_slots: (status == 200).then(|| "CNCLI_TEST_SLOTS_DO_NOT_LOG".to_string()),
             };
             let result = tracing::subscriber::with_default(subscriber, || {
-                let client = reqwest::blocking::Client::builder()
+                let client = crate::blocking_http_client_builder()
                     .no_proxy()
                     .timeout(Duration::from_secs(3))
                     .build()

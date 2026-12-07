@@ -9,6 +9,14 @@ updates:
       # breaks pallas StakeSnapshots Encode trait interop and duplicates minicbor in Cargo.lock.
       - dependency-name: "minicbor"
         versions: [">= 1.0.0"]
+      # txpipe/pallas (pallas-math) pins dashu-int 0.4.x; bumping direct dashu-int breaks
+      # FixedDecimal::from(&IBig) interop in leaderlog election and duplicates dashu-int in Cargo.lock.
+      - dependency-name: "dashu-int"
+        versions: [">= 0.5.0"]
+      # txpipe/vrf and curve25519-dalek 3.2.0 pin sha2 0.9 / digest 0.9; bumping direct sha2 breaks
+      # IdentityDigest64 Elligator2 parity tests in leaderlog election and duplicates sha2 in Cargo.lock.
+      - dependency-name: "sha2"
+        versions: [">= 0.10.0"]
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
