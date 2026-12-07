@@ -11,7 +11,7 @@ build = "build.rs"
 
 [dependencies]
 bech32 = "0.12.0"
-bincode = "2"
+bincode = "3"
 pallas-crypto = { version = "1.5.0-rc.3", git = "https://github.com/txpipe/pallas", rev = "9503f534ac6035d9c6377e8b239797e06751dc23" }
 pallas-math = { version = "1.5.0-rc.3", git = "https://github.com/txpipe/pallas", rev = "9503f534ac6035d9c6377e8b239797e06751dc23" }
 pallas-network = { version = "1.5.0-rc.3", git = "https://github.com/txpipe/pallas", rev = "9503f534ac6035d9c6377e8b239797e06751dc23" }
