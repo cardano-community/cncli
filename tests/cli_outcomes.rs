@@ -865,7 +865,7 @@ async fn newly_reached_tip_is_committed_and_already_at_tip_sends_done() {
             let raw = redb::Database::open(&db).unwrap();
             let tx = raw.begin_write().unwrap();
             {
-                let active_def: redb::TableDefinition<u64, (u64, &[u8])> =
+                let active_def: redb::TableDefinition<u64, (u64, [u8; 32])> =
                     redb::TableDefinition::new("chain_active_block_index");
                 let version_def: redb::TableDefinition<&str, u16> = redb::TableDefinition::new("version");
                 tx.delete_table(active_def).unwrap();
