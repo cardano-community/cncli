@@ -29,7 +29,7 @@ regex = "1.13.2"
 reqwest = { version = "0.13.5", default-features = false, features = ["blocking", "rustls", "json", "gzip", "deflate"] }
 rustls = "0.23.48"
 webpki-roots = "1.0.12"
-rusqlite = { version = "0.43.0", features = ["bundled", "fallible_uint"] }
+rusqlite = { version = "0.44.0", features = ["bundled", "fallible_uint"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde-aux = "4.5"
 serde_json = { version = "1.0.157", features = ["arbitrary_precision"] }
@@ -47,7 +47,7 @@ sha2 = "0.9.9"
 zeroize = "1.9.1"
 
 [dev-dependencies]
-rusqlite = { version = "0.43.0", features = ["hooks"] }
+rusqlite = { version = "0.44.0", features = ["hooks"] }
 tokio = { version = "1.54.1", features = ["test-util"] }
 
 [[test]]
