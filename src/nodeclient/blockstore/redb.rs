@@ -483,10 +483,10 @@ impl RedbBlockStore {
         let Some(first) = pending_blocks.first() else {
             return Ok(());
         };
-        let predecessor_number = first
-            .block_number
-            .checked_sub(1)
-            .ok_or_else(|| Error::DataIntegrity("First block number must be nonzero".into()))?;
+        let predecessor_number = first.block_number.checked_sub(1);
+        if predecessor_number.is_none() && !first.prev_hash.is_empty() {
+            return Err(Error::DataIntegrity("Block 0 must have an empty prev_hash".into()));
+        }
         let mut genesis = [0u8; 32];
         hex::decode_to_slice(shelley_genesis_hash, &mut genesis)
             .map_err(|_| Error::DataIntegrity("Shelley genesis hash must be 32 bytes of hex".into()))?;
@@ -530,7 +530,7 @@ impl RedbBlockStore {
                 let record = guard.value();
                 has_active_chain = true;
                 if record.block_number < first.block_number {
-                    if record.block_number == predecessor_number {
+                    if Some(record.block_number) == predecessor_number {
                         if record.hash.as_ref() != first.prev_hash.as_slice() || record.slot_number >= first.slot_number
                         {
                             return Err(Error::DataIntegrity(
@@ -554,7 +554,7 @@ impl RedbBlockStore {
             drop(slots);
             let mut prev_eta_v = match predecessor_nonce {
                 Some(nonce) => nonce,
-                None if !has_active_chain => Hash::from(genesis),
+                None if predecessor_number.is_none() || !has_active_chain => Hash::from(genesis),
                 None => return Err(Error::DataIntegrity("Active predecessor block is missing".into())),
             };
             for (key, record) in to_update {
@@ -902,7 +902,7 @@ impl RedbBlockStore {
         Err(Error::DataNotFound)
     }
 
-    fn redb_get_prev_hash_before_slot(&mut self, slot_number: u64) -> Result<Hash<32>, Error> {
+    fn redb_get_prev_hash_before_slot(&mut self, slot_number: u64) -> Result<Option<Hash<32>>, Error> {
         let read_tx = self.db.begin_read()?;
         let chain_table_slot_index = read_tx.open_multimap_table(CHAIN_TABLE_SLOT_INDEX)?;
         let chain_table = read_tx.open_table(CHAIN_TABLE)?;
@@ -910,12 +910,15 @@ impl RedbBlockStore {
         while let Some(entry) = iter.next_back() {
             let (slot, keys) = entry?;
             if let Some(record) = Self::active_at_slot(&chain_table, keys, slot.value())? {
+                if record.block_number == 0 && record.prev_hash.is_empty() {
+                    return Ok(None);
+                }
                 let hash: [u8; 32] = record
                     .prev_hash
                     .as_ref()
                     .try_into()
                     .map_err(|_| Error::DataIntegrity("Previous hash must be 32 bytes".into()))?;
-                return Ok(Hash::from(hash));
+                return Ok(Some(Hash::from(hash)));
             }
         }
 
@@ -1105,7 +1108,7 @@ impl BlockStore for RedbBlockStore {
         Ok(self.redb_get_eta_v_before_slot(slot_number)?)
     }
 
-    fn get_prev_hash_before_slot(&mut self, slot_number: u64) -> Result<Hash<32>, blockstore::Error> {
+    fn get_prev_hash_before_slot(&mut self, slot_number: u64) -> Result<Option<Hash<32>>, blockstore::Error> {
         Ok(self.redb_get_prev_hash_before_slot(slot_number)?)
     }
 
@@ -1442,11 +1445,11 @@ mod tests {
         assert_eq!(store.redb_get_tip_slot_number().unwrap(), 1_000_000);
         assert_eq!(
             store.redb_get_prev_hash_before_slot(1_000_001).unwrap(),
-            Hash::from([1; 32])
+            Some(Hash::from([1; 32]))
         );
         assert_eq!(
             store.redb_get_prev_hash_before_slot(1_000_000).unwrap(),
-            Hash::from([0; 32])
+            Some(Hash::from([0; 32]))
         );
         assert!(matches!(store.redb_get_eta_v_before_slot(10), Err(Error::DataNotFound)));
         let before = active(&store);
@@ -2710,5 +2713,68 @@ mod tests {
         // Subsequent open migrates cleanly to version 3 by dropping legacy index and backfilling from CHAIN_TABLE.
         let store = RedbBlockStore::new(&fixture.path()).unwrap();
         assert_eq!(active_index_entries(&store), vec![(1, 10, vec![1; 32])]);
+    }
+
+    #[test]
+    fn redb_save_block_supports_block_zero_and_enforces_invariants() {
+        use pallas_network::miniprotocols::Point;
+
+        let fixture = Fixture::new();
+        let mut store = RedbBlockStore::new(&fixture.path()).unwrap();
+        let genesis = "22".repeat(32);
+        let genesis_hash = Hash::from([0x22; 32]);
+
+        let mut block_zero = blockstore::tests::header(0, 0, 1, 0);
+        assert!(matches!(
+            store.redb_save_block(&[block_zero.clone()], &genesis),
+            Err(Error::DataIntegrity(msg)) if msg == "Block 0 must have an empty prev_hash"
+        ));
+
+        block_zero.prev_hash = crate::nodeclient::sync::HeaderBytes::new();
+        let block_one = blockstore::tests::header(1, 20, 2, 1);
+        store
+            .redb_save_block(&[block_zero.clone(), block_one], &genesis)
+            .unwrap();
+        let eta0 = generate_rolling_nonce(genesis_hash, &block_zero.eta_vrf_0);
+        assert_eq!(store.redb_get_eta_v_before_slot(1).unwrap(), eta0);
+        assert_eq!(store.redb_get_prev_hash_before_slot(1).unwrap(), None);
+        assert_eq!(
+            store.redb_get_prev_hash_before_slot(21).unwrap(),
+            Some(Hash::from([1; 32]))
+        );
+        assert_eq!(
+            active_index_entries(&store),
+            vec![(0, 0, vec![1; 32]), (1, 20, vec![2; 32])]
+        );
+
+        // Missing predecessor for block_number > 0 fails on non-empty active chain.
+        assert!(matches!(
+            store.redb_save_block(&[blockstore::tests::header(3, 60, 4, 3)], &genesis),
+            Err(Error::DataIntegrity(msg)) if msg == "Active predecessor block is missing"
+        ));
+
+        // Rollback to block 0 orphans block 1 and keeps block 0 active.
+        store.redb_rollback_to(&Point::Specific(0, vec![1; 32])).unwrap();
+        assert_eq!(store.redb_load_blocks().unwrap(), vec![(0, vec![1; 32])]);
+        assert_eq!(active_index_entries(&store), vec![(0, 0, vec![1; 32])]);
+
+        // Saving a replacement block 0 orphans the existing active block 0 and updates active index.
+        let replacement_zero = blockstore::tests::genesis_header(10, 9);
+        store
+            .redb_save_block(std::slice::from_ref(&replacement_zero), &genesis)
+            .unwrap();
+        assert_eq!(store.redb_load_blocks().unwrap(), vec![(10, vec![9; 32])]);
+        assert_eq!(active_index_entries(&store), vec![(0, 10, vec![9; 32])]);
+        assert!(
+            store
+                .redb_find_block_by_hash(&hex::encode([1; 32]))
+                .unwrap()
+                .unwrap()
+                .orphaned
+        );
+        assert_eq!(
+            store.redb_get_eta_v_before_slot(11).unwrap(),
+            generate_rolling_nonce(genesis_hash, &replacement_zero.eta_vrf_0)
+        );
     }
 }

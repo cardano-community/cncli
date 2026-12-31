@@ -5,7 +5,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use pallas_crypto::hash::Hasher;
-use pallas_network::facades::{KeepAliveLoop, PeerClient, DEFAULT_KEEP_ALIVE_INTERVAL_SEC};
+use pallas_network::facades::{KeepAliveLoop, DEFAULT_KEEP_ALIVE_INTERVAL_SEC};
 use pallas_network::miniprotocols::chainsync::{HeaderContent, NextResponse, Tip};
 use pallas_network::miniprotocols::handshake::Confirmation;
 use pallas_network::miniprotocols::{
@@ -23,6 +23,7 @@ use crate::nodeclient::blockstore::redb::RedbBlockStore;
 use crate::nodeclient::blockstore::sqlite::SqLiteBlockStore;
 use crate::nodeclient::blockstore::BlockStore;
 
+mod pipeline;
 pub(crate) mod pooltool;
 
 const FIVE_SECS: Duration = Duration::from_secs(5);
@@ -708,6 +709,39 @@ fn decode_multi_era_fallback(variant: u8, cbor: &[u8], skip_eta_vrf: bool) -> Re
                 protocol_minor_version: body.protocol_version.1,
             }
         }
+        MultiEraHeader::Dijkstra(header) => {
+            let body = &header.header_body;
+            let opcert = &body.operational_cert;
+            BlockHeader {
+                block_number: multi_era_header.number(),
+                slot_number: multi_era_header.slot(),
+                hash: *multi_era_header.hash(),
+                prev_hash: multi_era_header
+                    .previous_hash()
+                    .map_or_else(HeaderBytes::new, |prev| HeaderBytes::from_slice(prev.as_slice())),
+                node_vkey: HeaderBytes::from_slice(multi_era_header.issuer_vkey().unwrap_or_default()),
+                node_vrf_vkey: HeaderBytes::from_slice(multi_era_header.vrf_vkey().unwrap_or_default()),
+                block_vrf_0: HeaderBytes::from_slice(&body.vrf_result.0),
+                block_vrf_1: HeaderBytes::from_slice(&body.vrf_result.1),
+                eta_vrf_0: if skip_eta_vrf {
+                    HeaderBytes::new()
+                } else {
+                    HeaderBytes::from_slice(&nonce_vrf_output)
+                },
+                eta_vrf_1: HeaderBytes::new(),
+                leader_vrf_0: HeaderBytes::from_slice(&leader_vrf_output),
+                leader_vrf_1: HeaderBytes::new(),
+                block_size: body.block_body_size,
+                block_body_hash: *body.block_body_hash,
+                pool_opcert: HeaderBytes::from_slice(&opcert.operational_cert_hot_vkey),
+                unknown_0: opcert.operational_cert_sequence_number,
+                unknown_1: opcert.operational_cert_kes_period,
+                unknown_2: HeaderBytes::from_slice(&opcert.operational_cert_sigma),
+                protocol_major_version: u64::from(body.header_version_info.highest_supported_major_version),
+                protocol_minor_version: u64::from(body.header_version_info.self_reported_software_tag),
+            }
+        }
+        _ => return Err(pallas_traverse::Error::UnknownEra(u16::from(variant)).into()),
     };
     Ok(Some(header))
 }
@@ -800,7 +834,10 @@ fn get_intersect_blocks(block_store: &mut dyn BlockStore) -> Result<Vec<Point>, 
     Ok(chain_blocks)
 }
 
-async fn do_chainsync(client: &mut chainsync::N2NClient, observer: &mut ChainObserver) -> Result<(), Error> {
+async fn do_chainsync(
+    client: &mut pipeline::PipelinedChainSyncClient,
+    observer: &mut ChainObserver,
+) -> Result<(), Error> {
     let mut pipeline = match &mut observer.sink {
         ChainSink::Store { store, .. } => {
             let points = get_intersect_blocks(store.as_mut())?;
@@ -812,10 +849,10 @@ async fn do_chainsync(client: &mut chainsync::N2NClient, observer: &mut ChainObs
                 return Ok(());
             }
             let mut pipeline = if observer.exit_when_tip_reached {
-                chainsync::Pipeline::stop_at_tip(chainsync::DEFAULT_PIPELINE_WINDOW)
+                pipeline::Pipeline::stop_at_tip(pipeline::DEFAULT_PIPELINE_WINDOW)
                     .with_min_refill(SYNC_PIPELINE_MIN_REFILL)
             } else {
-                chainsync::Pipeline::follow_tip(chainsync::DEFAULT_PIPELINE_WINDOW)
+                pipeline::Pipeline::follow_tip(pipeline::DEFAULT_PIPELINE_WINDOW)
                     .with_min_refill(SYNC_PIPELINE_MIN_REFILL)
             };
             pipeline.reset_after_intersect(&tip);
@@ -823,7 +860,7 @@ async fn do_chainsync(client: &mut chainsync::N2NClient, observer: &mut ChainObs
         }
         ChainSink::Tip(_) => {
             client.intersect_tip().await?;
-            chainsync::Pipeline::follow_tip(1)
+            pipeline::Pipeline::follow_tip(1)
         }
     };
 
@@ -863,7 +900,7 @@ async fn do_chainsync(client: &mut chainsync::N2NClient, observer: &mut ChainObs
     Ok(())
 }
 
-// ponytail: pinned Pallas 9503f534 abort never suspends; replace this guard if abort gains an await.
+// ponytail: pinned Pallas 6d82c914 abort never suspends; replace this guard if abort gains an await.
 // One poll aborts both plexer tasks when the owning command future is cancelled.
 struct SessionCleanup {
     plexer: Option<pallas_network::multiplexer::RunningPlexer>,
@@ -929,12 +966,21 @@ fn spawn_keepalive(
     (handle, Some(FinishKeepAlive { request, acknowledged }))
 }
 
+struct SyncPeer {
+    plexer: pallas_network::multiplexer::RunningPlexer,
+    keepalive: pallas_network::facades::KeepAliveHandle,
+    chainsync: pipeline::PipelinedChainSyncClient,
+    _blockfetch: blockfetch::Client,
+    _txsubmission: txsubmission::Client,
+    _peersharing: peersharing::Client,
+}
+
 async fn connect_peer(
     host: &str,
     port: u16,
     network_magic: u64,
     finish_on_tip: bool,
-) -> Result<(PeerClient, Option<FinishKeepAlive>), Error> {
+) -> Result<(SyncPeer, Option<FinishKeepAlive>), Error> {
     let bearer = tokio::time::timeout(FIVE_SECS, async {
         let addresses = tokio::net::lookup_host((host, port)).await?;
         let mut last_error = std::io::Error::new(std::io::ErrorKind::NotFound, "peer resolved to no addresses");
@@ -976,41 +1022,49 @@ async fn connect_peer(
         return Err(error);
     }
     let (keepalive, finish) = spawn_keepalive(keepalive, finish_on_tip);
+    let mut blockfetch = blockfetch::Client::new(bf_channel);
+    blockfetch.disable_size_limits();
     Ok((
-        PeerClient {
+        SyncPeer {
             plexer: cleanup
                 .plexer
                 .take()
                 .ok_or_else(|| Error::Reporter("missing peer transport".into()))?,
             keepalive,
-            chainsync: chainsync::Client::new(cs_channel),
-            blockfetch: blockfetch::Client::new(bf_channel),
-            txsubmission: txsubmission::Client::new(txsub_channel),
-            peersharing: peersharing::Client::new(peersharing_channel),
+            chainsync: pipeline::PipelinedChainSyncClient::new(cs_channel),
+            _blockfetch: blockfetch,
+            _txsubmission: txsubmission::Client::new(txsub_channel),
+            _peersharing: peersharing::Client::new(peersharing_channel),
         },
         finish,
     ))
 }
 
+fn retryable_plexer(error: &pallas_network::multiplexer::Error) -> bool {
+    !matches!(
+        error,
+        pallas_network::multiplexer::Error::Decoding(_) | pallas_network::multiplexer::Error::Encoding(_)
+    )
+}
+
 fn retryable(error: &Error) -> bool {
     match error {
         Error::Io(_) | Error::Timeout(_) => true,
-        Error::ChainSync(chainsync::ClientError::Plexer(_) | chainsync::ClientError::InvalidInbound) => true,
-        Error::HandshakeProtocol(handshake::Error::Plexer(_) | handshake::Error::InvalidInbound) => true,
-        Error::KeepAlive(
-            keepalive::ClientError::Plexer(_)
-            | keepalive::ClientError::InvalidInbound
-            | keepalive::ClientError::KeepAliveCookieMismatch,
-        ) => true,
-        Error::Peer(
-            pallas_network::facades::Error::PlexerFailure(_) | pallas_network::facades::Error::ConnectFailure(_),
-        ) => true,
-        Error::Peer(pallas_network::facades::Error::KeepAliveClientLoop(error)) => matches!(
-            error,
-            keepalive::ClientError::Plexer(_)
-                | keepalive::ClientError::InvalidInbound
-                | keepalive::ClientError::KeepAliveCookieMismatch
-        ),
+        Error::ChainSync(chainsync::ClientError::Plexer(error)) => retryable_plexer(error),
+        Error::ChainSync(chainsync::ClientError::InvalidInbound) => true,
+        Error::HandshakeProtocol(handshake::Error::Plexer(error)) => retryable_plexer(error),
+        Error::HandshakeProtocol(handshake::Error::InvalidInbound) => true,
+        Error::KeepAlive(keepalive::ClientError::Plexer(error)) => retryable_plexer(error),
+        Error::KeepAlive(keepalive::ClientError::InvalidInbound | keepalive::ClientError::KeepAliveCookieMismatch) => {
+            true
+        }
+        Error::Peer(pallas_network::facades::Error::PlexerFailure(error)) => retryable_plexer(error),
+        Error::Peer(pallas_network::facades::Error::ConnectFailure(_)) => true,
+        Error::Peer(pallas_network::facades::Error::KeepAliveClientLoop(error)) => match error {
+            keepalive::ClientError::Plexer(error) => retryable_plexer(error),
+            keepalive::ClientError::InvalidInbound | keepalive::ClientError::KeepAliveCookieMismatch => true,
+            _ => false,
+        },
         _ => false,
     }
 }
@@ -1038,11 +1092,11 @@ async fn stop_peer(
 }
 
 async fn chain_session(
-    peer: PeerClient,
+    peer: SyncPeer,
     finish: Option<FinishKeepAlive>,
     observer: &mut ChainObserver,
 ) -> Result<(), Error> {
-    let PeerClient {
+    let SyncPeer {
         plexer,
         mut keepalive,
         mut chainsync,
@@ -1181,7 +1235,7 @@ pub(crate) async fn sendtip(
         };
         let result = match connection {
             Ok((peer, _)) => {
-                let PeerClient {
+                let SyncPeer {
                     plexer,
                     mut keepalive,
                     mut chainsync,
@@ -1445,7 +1499,8 @@ mod tests {
                 Bearer::accept_tcp(&listener)
             );
             let mut client_plexer = Plexer::new(client_bearer.unwrap());
-            let mut client = chainsync::Client::new(client_plexer.subscribe_client(PROTOCOL_N2N_CHAIN_SYNC));
+            let mut client =
+                pipeline::PipelinedChainSyncClient::new(client_plexer.subscribe_client(PROTOCOL_N2N_CHAIN_SYNC));
             let client_plexer = client_plexer.spawn();
             let mut server_plexer = Plexer::new(server_bearer.unwrap().0);
             let mut server =
@@ -1802,7 +1857,7 @@ mod tests {
         fn get_prev_hash_before_slot(
             &mut self,
             _slot: u64,
-        ) -> Result<pallas_crypto::hash::Hash<32>, blockstore::Error> {
+        ) -> Result<Option<pallas_crypto::hash::Hash<32>>, blockstore::Error> {
             unreachable!()
         }
         fn save_slots(
@@ -2262,7 +2317,7 @@ mod tests {
             fn get_prev_hash_before_slot(
                 &mut self,
                 _slot: u64,
-            ) -> Result<pallas_crypto::hash::Hash<32>, blockstore::Error> {
+            ) -> Result<Option<pallas_crypto::hash::Hash<32>>, blockstore::Error> {
                 unreachable!()
             }
             fn save_slots(
@@ -2606,7 +2661,8 @@ mod tests {
                 Bearer::accept_tcp(&listener)
             );
             let mut client_plexer = Plexer::new(client_bearer.unwrap());
-            let mut client = chainsync::Client::new(client_plexer.subscribe_client(PROTOCOL_N2N_CHAIN_SYNC));
+            let mut client =
+                pipeline::PipelinedChainSyncClient::new(client_plexer.subscribe_client(PROTOCOL_N2N_CHAIN_SYNC));
             let client_plexer = client_plexer.spawn();
 
             let mut server_plexer = Plexer::new(server_bearer.unwrap().0);
@@ -2728,7 +2784,8 @@ mod tests {
                 Bearer::accept_tcp(&listener)
             );
             let mut client_plexer = Plexer::new(client_bearer.unwrap());
-            let mut client = chainsync::Client::new(client_plexer.subscribe_client(PROTOCOL_N2N_CHAIN_SYNC));
+            let mut client =
+                pipeline::PipelinedChainSyncClient::new(client_plexer.subscribe_client(PROTOCOL_N2N_CHAIN_SYNC));
             let client_plexer = client_plexer.spawn();
             let mut server_plexer = Plexer::new(server_bearer.unwrap().0);
             let mut server =
@@ -2847,7 +2904,8 @@ mod tests {
                 Bearer::accept_tcp(&listener)
             );
             let mut client_plexer = Plexer::new(client_bearer.unwrap());
-            let mut client = chainsync::Client::new(client_plexer.subscribe_client(PROTOCOL_N2N_CHAIN_SYNC));
+            let mut client =
+                pipeline::PipelinedChainSyncClient::new(client_plexer.subscribe_client(PROTOCOL_N2N_CHAIN_SYNC));
             let client_plexer = client_plexer.spawn();
             let mut server_plexer = Plexer::new(server_bearer.unwrap().0);
             let mut buf = pallas_network::multiplexer::ChannelBuffer::new(
@@ -2938,7 +2996,8 @@ mod tests {
                 Bearer::accept_tcp(&listener)
             );
             let mut client_plexer = Plexer::new(client_bearer.unwrap());
-            let mut client = chainsync::Client::new(client_plexer.subscribe_client(PROTOCOL_N2N_CHAIN_SYNC));
+            let mut client =
+                pipeline::PipelinedChainSyncClient::new(client_plexer.subscribe_client(PROTOCOL_N2N_CHAIN_SYNC));
             let client_plexer = client_plexer.spawn();
             let mut server_plexer = Plexer::new(server_bearer.unwrap().0);
             let mut buf = pallas_network::multiplexer::ChannelBuffer::new(
@@ -3103,7 +3162,8 @@ mod tests {
             let (proxy_addr, proxy_task) = spawn_delay_proxy(server_addr, rtt).await;
             let bearer = Bearer::connect_tcp(proxy_addr).await.unwrap();
             let mut client_plexer = Plexer::new(bearer);
-            let mut client = chainsync::Client::new(client_plexer.subscribe_client(PROTOCOL_N2N_CHAIN_SYNC));
+            let mut client =
+                pipeline::PipelinedChainSyncClient::new(client_plexer.subscribe_client(PROTOCOL_N2N_CHAIN_SYNC));
             let client_plexer = client_plexer.spawn();
 
             let started = Instant::now();
@@ -3128,6 +3188,136 @@ mod tests {
 
             let mut reopened = SqLiteBlockStore::new(&path).unwrap();
             assert_eq!(reopened.get_tip_slot_number().unwrap(), slice.last().unwrap().slot);
+        }
+    }
+
+    #[test]
+    fn dijkstra_node12_headers_decode_with_exact_praos2_hashes_and_version_info() {
+        let cases = [
+            (
+                "dijkstra-node12-empty.block",
+                include_str!("../../../tests/data/dijkstra/dijkstra-node12-empty.block"),
+                59u64,
+                1u64,
+                "ef1f7af884c9c9f56bd128758b4183f4f47c00b559957e1c9bb407f3e1ab53ff",
+            ),
+            (
+                "dijkstra-node12-payment.block",
+                include_str!("../../../tests/data/dijkstra/dijkstra-node12-payment.block"),
+                116u64,
+                30u64,
+                "d299d0efd16fc5fa11ffb53dee6b44b5b71bc0009db84c24d9b871ca19f9aff0",
+            ),
+            (
+                "dijkstra-node12-subtx.block",
+                include_str!("../../../tests/data/dijkstra/dijkstra-node12-subtx.block"),
+                189u64,
+                64u64,
+                "2cc49b62ff5b0539952b403e9e88e3bca8e9d8a94f7e0ced71186bfc031da86e",
+            ),
+        ];
+
+        for (name, hex_str, expected_slot, expected_number, expected_hash) in cases {
+            let block_cbor = hex::decode(hex_str.trim()).expect("valid fixture hex");
+            let block = pallas_traverse::MultiEraBlock::decode(&block_cbor).expect("decode node 12.0.1 block");
+            let header_cbor = block.header().cbor().to_vec();
+
+            let full = decode_multi_era_fallback(7, &header_cbor, false)
+                .expect("decode dijkstra header")
+                .expect("dijkstra header should not be skipped");
+            assert_eq!(full.slot_number, expected_slot, "{name}");
+            assert_eq!(full.block_number, expected_number, "{name}");
+            assert_eq!(hex::encode(full.hash), expected_hash, "{name}");
+            assert_eq!(full.protocol_major_version, 12, "{name}");
+            assert_eq!(full.protocol_minor_version, 786_704, "{name}");
+            assert_eq!(full.eta_vrf_0.len(), 32, "{name}");
+            assert_eq!(full.leader_vrf_0.len(), 32, "{name}");
+
+            let tip_only = decode_multi_era_fallback(7, &header_cbor, true)
+                .expect("decode dijkstra header for tip")
+                .expect("dijkstra header should not be skipped");
+            assert_eq!(hex::encode(tip_only.hash), expected_hash, "{name}");
+            assert!(tip_only.eta_vrf_0.is_empty(), "{name}");
+            assert_eq!(tip_only.leader_vrf_0, full.leader_vrf_0, "{name}");
+
+            let captured = CaptureBlockStore::default();
+            let mut observer = ChainObserver::new(
+                ChainSink::Store {
+                    store: Box::new(captured.clone()),
+                    pending: Vec::new(),
+                    shelley_genesis_hash: "00".repeat(32),
+                },
+                false,
+            );
+            let content = HeaderContent {
+                variant: 7,
+                byron_prefix: None,
+                cbor: header_cbor,
+            };
+            let (_, number) = observer
+                .on_roll_forward(&content, &Tip(Point::Origin, expected_number))
+                .expect("on_roll_forward dijkstra");
+            assert_eq!(number, Some(expected_number), "{name}");
+            observer.flush().expect("flush dijkstra");
+            let saved = captured.0.lock().unwrap();
+            assert_eq!(saved.len(), 1, "{name}");
+            assert_eq!(saved[0], full, "{name}");
+        }
+    }
+
+    #[test]
+    fn retryable_rejects_multiplexer_decoding_and_encoding_errors() {
+        use pallas_network::multiplexer;
+
+        let non_retryable = [
+            Error::ChainSync(chainsync::ClientError::Plexer(multiplexer::Error::Decoding(
+                "size limit exceeded".into(),
+            ))),
+            Error::ChainSync(chainsync::ClientError::Plexer(multiplexer::Error::Encoding(
+                "encode failed".into(),
+            ))),
+            Error::HandshakeProtocol(handshake::Error::Plexer(multiplexer::Error::Decoding(
+                "bad handshake".into(),
+            ))),
+            Error::HandshakeProtocol(handshake::Error::Plexer(multiplexer::Error::Encoding(
+                "bad handshake".into(),
+            ))),
+            Error::KeepAlive(keepalive::ClientError::Plexer(multiplexer::Error::Decoding(
+                "bad keepalive".into(),
+            ))),
+            Error::KeepAlive(keepalive::ClientError::Plexer(multiplexer::Error::Encoding(
+                "bad keepalive".into(),
+            ))),
+            Error::Peer(pallas_network::facades::Error::PlexerFailure(
+                multiplexer::Error::Decoding("bad frame".into()),
+            )),
+            Error::Peer(pallas_network::facades::Error::PlexerFailure(
+                multiplexer::Error::Encoding("bad frame".into()),
+            )),
+            Error::Peer(pallas_network::facades::Error::KeepAliveClientLoop(
+                keepalive::ClientError::Plexer(multiplexer::Error::Decoding("bad keepalive".into())),
+            )),
+            Error::Peer(pallas_network::facades::Error::KeepAliveClientLoop(
+                keepalive::ClientError::Plexer(multiplexer::Error::Encoding("bad keepalive".into())),
+            )),
+        ];
+        for error in &non_retryable {
+            assert!(!retryable(error), "expected non-retryable for {error:?}");
+        }
+
+        let still_retryable = [
+            Error::ChainSync(chainsync::ClientError::Plexer(multiplexer::Error::EmptyBearer)),
+            Error::HandshakeProtocol(handshake::Error::Plexer(multiplexer::Error::AgentDequeue)),
+            Error::KeepAlive(keepalive::ClientError::Plexer(multiplexer::Error::EmptyBearer)),
+            Error::Peer(pallas_network::facades::Error::PlexerFailure(
+                multiplexer::Error::EmptyBearer,
+            )),
+            Error::Peer(pallas_network::facades::Error::KeepAliveClientLoop(
+                keepalive::ClientError::Plexer(multiplexer::Error::AgentDequeue),
+            )),
+        ];
+        for error in &still_retryable {
+            assert!(retryable(error), "expected retryable for {error:?}");
         }
     }
 }

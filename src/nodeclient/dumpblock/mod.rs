@@ -104,11 +104,13 @@ pub async fn run(args: Args) -> Result<(), DumpBlockError> {
         handshake::Confirmation::Accepted(_, _) => {
             let keepalive =
                 KeepAliveLoop::client(keepalive, Duration::from_secs(DEFAULT_KEEP_ALIVE_INTERVAL_SEC)).spawn();
+            let mut blockfetch = blockfetch::Client::new(bf_channel);
+            blockfetch.disable_size_limits();
             let peer = PeerClient {
                 plexer,
                 keepalive,
                 chainsync: chainsync::Client::new(cs_channel),
-                blockfetch: blockfetch::Client::new(bf_channel),
+                blockfetch,
                 txsubmission: txsubmission::Client::new(txsub_channel),
                 peersharing: peersharing::Client::new(peersharing_channel),
             };
