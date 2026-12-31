@@ -579,10 +579,21 @@ fn resolve_epoch_and_nonce(params: EpochNonceParams<'_>) -> Result<ResolvedEpoch
             debug!("nc: {}", nc);
 
             let nh = params.block_store.get_prev_hash_before_slot(first_slot_of_prev_epoch)?;
-            debug!("nh: {}", nh);
+            debug!("nh: {:?}", nh);
 
             debug!("extra_entropy: {:?}", &params.extra_entropy);
-            generate_epoch_nonce(nc, nh, extra_entropy_vec.as_deref())
+            match nh {
+                Some(nh) => generate_epoch_nonce(nc, nh, extra_entropy_vec.as_deref()),
+                None => match extra_entropy_vec.as_deref() {
+                    Some(extra_entropy) => {
+                        let mut hasher = Hasher::<256>::new();
+                        hasher.input(nc.as_ref());
+                        hasher.input(extra_entropy);
+                        hasher.finalize()
+                    }
+                    None => nc,
+                },
+            }
         }
     };
 
@@ -1458,5 +1469,94 @@ mod tests {
             u64::MAX,
             &super::rational::ExactRatio::from_text("1").unwrap()
         ));
+    }
+
+    #[test]
+    fn epoch_nonce_treats_block_zero_empty_prev_hash_as_neutral_nonce() {
+        use super::{calculate_epoch_nonce_with_writer, BlockStore, NonceRequest, SqLiteBlockStore};
+        use crate::nodeclient::blockstore::tests::{genesis_header, header};
+        use pallas_crypto::{
+            hash::{Hash, Hasher},
+            nonce::generate_rolling_nonce,
+        };
+        use std::fs;
+
+        let dir = std::env::temp_dir().join(format!("cncli-neutral-nonce-{}", uuid::Uuid::now_v7()));
+        fs::create_dir(&dir).unwrap();
+        let byron = dir.join("byron.json");
+        let shelley = dir.join("shelley.json");
+        let db = dir.join("chain.db");
+
+        // Preview-style zero-Byron timeline: shelley_transition_epoch = 0, epoch_length = 100.
+        // For epoch 2: first_slot_of_epoch = 200, first_slot_of_prev_epoch = 100,
+        // stability_window (cpraos, k=1, f=0.05) = 4 * 1 / 0.05 = 80 => stability_window_start = 120.
+        let start_time = Utc::now().timestamp() - 250;
+        fs::write(
+            &byron,
+            format!(
+                r#"{{"blockVersionData":{{"slotDuration":"20000"}},"protocolConsts":{{"k":1}},"startTime":{start_time}}}"#
+            ),
+        )
+        .unwrap();
+        fs::write(
+            &shelley,
+            r#"{"activeSlotsCoeff":0.05,"epochLength":100,"networkMagic":2,"slotLength":1,"systemStart":"2020-07-29T21:44:51Z"}"#,
+        )
+        .unwrap();
+
+        let genesis_hex = "00".repeat(32);
+        let b0 = genesis_header(10, 1);
+        let b1 = header(1, 110, 2, 1);
+        let b2 = header(2, 240, 3, 2);
+        let eta_0 = generate_rolling_nonce(Hash::from([0; 32]), &b0.eta_vrf_0);
+        let eta_1 = generate_rolling_nonce(eta_0, &b1.eta_vrf_0);
+
+        let mut store = SqLiteBlockStore::new(&db).unwrap();
+        store.save_block(&[b0, b1, b2], &genesis_hex).unwrap();
+        drop(store);
+
+        // Without extra_entropy: NeutralNonce * nc == nc.
+        let mut out = Vec::new();
+        calculate_epoch_nonce_with_writer(
+            &NonceRequest {
+                db_path: &db,
+                byron_genesis: &byron,
+                shelley_genesis: &shelley,
+                extra_entropy: None,
+                ledger_set: &crate::LedgerSet::Set,
+                shelley_transition_epoch: Some(0),
+                consensus: "cpraos",
+                epoch: Some(2),
+            },
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), format!("{}\n", hex::encode(eta_1)));
+
+        // With extra_entropy: Blake2b_256(nc || extra_entropy).
+        let mut out_extra = Vec::new();
+        calculate_epoch_nonce_with_writer(
+            &NonceRequest {
+                db_path: &db,
+                byron_genesis: &byron,
+                shelley_genesis: &shelley,
+                extra_entropy: Some("deadbeef"),
+                ledger_set: &crate::LedgerSet::Set,
+                shelley_transition_epoch: Some(0),
+                consensus: "cpraos",
+                epoch: Some(2),
+            },
+            &mut out_extra,
+        )
+        .unwrap();
+        let mut hasher = Hasher::<256>::new();
+        hasher.input(eta_1.as_ref());
+        hasher.input(&hex::decode("deadbeef").unwrap());
+        let expected_extra = hasher.finalize();
+        assert_eq!(
+            String::from_utf8(out_extra).unwrap(),
+            format!("{}\n", hex::encode(expected_extra))
+        );
+        fs::remove_dir_all(dir).unwrap();
     }
 }

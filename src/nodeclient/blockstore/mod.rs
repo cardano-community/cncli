@@ -49,7 +49,7 @@ pub(crate) trait BlockStore {
     fn find_block_by_hash(&mut self, hash_start: &str) -> Result<Option<Block>, Error>;
     fn get_tip_slot_number(&mut self) -> Result<u64, Error>;
     fn get_eta_v_before_slot(&mut self, slot_number: u64) -> Result<Hash<32>, Error>;
-    fn get_prev_hash_before_slot(&mut self, slot_number: u64) -> Result<Hash<32>, Error>;
+    fn get_prev_hash_before_slot(&mut self, slot_number: u64) -> Result<Option<Hash<32>>, Error>;
     fn save_slots(&mut self, epoch: u64, pool_id: &str, slot_qty: u64, slots: &str, hash: &str) -> Result<(), Error>;
 
     /// Get the number of slots and the hash from the block store for the epoch and pool_id

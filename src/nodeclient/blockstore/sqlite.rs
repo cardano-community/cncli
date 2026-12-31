@@ -266,8 +266,9 @@ impl SqLiteBlockStore {
         let Some(first) = pending_blocks.first() else {
             return Ok(());
         };
-        if first.block_number == 0 {
-            return Err(Error::DataIntegrity("First block number must be positive".into()));
+        let predecessor_number = first.block_number.checked_sub(1);
+        if predecessor_number.is_none() && !first.prev_hash.is_empty() {
+            return Err(Error::DataIntegrity("Block 0 must have an empty prev_hash".into()));
         }
         let genesis = Self::decode_hash(shelley_genesis_hash, "Shelley genesis hash")?;
         for pair in pending_blocks.windows(2) {
@@ -279,38 +280,41 @@ impl SqLiteBlockStore {
             }
         }
         let tx = self.db.transaction()?;
-        let mut prev_eta_v = {
-            let mut stmt =
-                tx.prepare("SELECT hash, eta_v, slot_number FROM chain WHERE block_number = ?1 AND orphaned = 0")?;
-            let mut rows = stmt.query([first.block_number - 1])?;
-            match rows.next()? {
-                Some(row) => {
-                    let hash: String = row.get(0)?;
-                    let nonce: String = row.get(1)?;
-                    let slot: u64 = row.get(2)?;
-                    if rows.next()?.is_some() {
-                        return Err(Error::DataIntegrity("Multiple active predecessor blocks".into()));
+        let mut prev_eta_v = match predecessor_number {
+            None => genesis,
+            Some(predecessor_number) => {
+                let mut stmt =
+                    tx.prepare("SELECT hash, eta_v, slot_number FROM chain WHERE block_number = ?1 AND orphaned = 0")?;
+                let mut rows = stmt.query([predecessor_number])?;
+                match rows.next()? {
+                    Some(row) => {
+                        let hash: String = row.get(0)?;
+                        let nonce: String = row.get(1)?;
+                        let slot: u64 = row.get(2)?;
+                        if rows.next()?.is_some() {
+                            return Err(Error::DataIntegrity("Multiple active predecessor blocks".into()));
+                        }
+                        if Self::decode_hash(&hash, "Predecessor hash")?.as_slice() != first.prev_hash.as_slice()
+                            || slot >= first.slot_number
+                        {
+                            return Err(Error::DataIntegrity(
+                                "Pending batch does not extend its active predecessor".into(),
+                            ));
+                        }
+                        Self::decode_hash(&nonce, "Predecessor nonce")?
                     }
-                    if Self::decode_hash(&hash, "Predecessor hash")?.as_slice() != first.prev_hash.as_slice()
-                        || slot >= first.slot_number
-                    {
-                        return Err(Error::DataIntegrity(
-                            "Pending batch does not extend its active predecessor".into(),
-                        ));
+                    None => {
+                        let has_active: bool =
+                            tx.query_row("SELECT EXISTS(SELECT 1 FROM chain WHERE orphaned = 0)", [], |row| {
+                                row.get(0)
+                            })?;
+                        if has_active {
+                            return Err(Error::DataIntegrity(
+                                "Missing predecessor in nonempty active chain".into(),
+                            ));
+                        }
+                        genesis
                     }
-                    Self::decode_hash(&nonce, "Predecessor nonce")?
-                }
-                None => {
-                    let has_active: bool =
-                        tx.query_row("SELECT EXISTS(SELECT 1 FROM chain WHERE orphaned = 0)", [], |row| {
-                            row.get(0)
-                        })?;
-                    if has_active {
-                        return Err(Error::DataIntegrity(
-                            "Missing predecessor in nonempty active chain".into(),
-                        ));
-                    }
-                    genesis
                 }
             }
         };
@@ -581,15 +585,18 @@ impl SqLiteBlockStore {
         Ok(eta_v)
     }
 
-    fn sql_get_prev_hash_before_slot(&mut self, slot_number: u64) -> Result<Hash<32>, Error> {
+    fn sql_get_prev_hash_before_slot(&mut self, slot_number: u64) -> Result<Option<Hash<32>>, Error> {
         let db = &self.db;
-        let prev_hash_hex: String = db.query_row(
-            "SELECT prev_hash FROM chain WHERE orphaned = 0 AND slot_number < ?1 ORDER BY slot_number DESC LIMIT 1",
+        let (block_number, prev_hash_hex): (u64, String) = db.query_row(
+            "SELECT block_number, prev_hash FROM chain WHERE orphaned = 0 AND slot_number < ?1 ORDER BY slot_number DESC LIMIT 1",
             [&slot_number],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
+        if block_number == 0 && prev_hash_hex.is_empty() {
+            return Ok(None);
+        }
         let prev_hash: Hash<32> = Hash::from_str(&prev_hash_hex)?;
-        Ok(prev_hash)
+        Ok(Some(prev_hash))
     }
 
     fn sql_save_slots(
@@ -714,7 +721,7 @@ impl BlockStore for SqLiteBlockStore {
         Ok(self.sql_get_eta_v_before_slot(slot_number)?)
     }
 
-    fn get_prev_hash_before_slot(&mut self, slot_number: u64) -> Result<Hash<32>, blockstore::Error> {
+    fn get_prev_hash_before_slot(&mut self, slot_number: u64) -> Result<Option<Hash<32>>, blockstore::Error> {
         Ok(self.sql_get_prev_hash_before_slot(slot_number)?)
     }
 
@@ -1122,7 +1129,10 @@ mod tests {
 
         let (prev_hash, work) = sqlite_work(&mut store, |store| store.sql_get_prev_hash_before_slot(TIP));
         eprintln!("previous-hash boundary: {work} sampled VM operations");
-        assert_eq!(prev_hash, Hash::from_str(&format!("{:064x}", BLOCKS - 2)).unwrap());
+        assert_eq!(
+            prev_hash,
+            Some(Hash::from_str(&format!("{:064x}", BLOCKS - 2)).unwrap())
+        );
         assert!(work < 10_000, "previous-hash boundary used {work} VM operations");
 
         let active_tip_hash = format!("{BLOCKS:064x}");
@@ -2271,5 +2281,60 @@ mod tests {
             assert!(found.is_none());
             assert_eq!(work, 0);
         }
+    }
+
+    #[test]
+    fn sql_save_block_supports_block_zero_and_enforces_invariants() {
+        let fixture = Fixture::new();
+        let mut store = SqLiteBlockStore::new(&fixture.db_path()).unwrap();
+        let genesis = "22".repeat(32);
+        let genesis_hash = Hash::from([0x22; 32]);
+
+        let mut bad_block_zero = blockstore::tests::header(0, 0, 1, 0);
+        assert!(matches!(
+            store.sql_save_block(&[bad_block_zero.clone()], &genesis),
+            Err(Error::DataIntegrity(msg)) if msg == "Block 0 must have an empty prev_hash"
+        ));
+
+        bad_block_zero.prev_hash = crate::nodeclient::sync::HeaderBytes::new();
+        let block_one = blockstore::tests::header(1, 20, 2, 1);
+        store
+            .sql_save_block(&[bad_block_zero.clone(), block_one.clone()], &genesis)
+            .unwrap();
+        let eta0 = generate_rolling_nonce(genesis_hash, &bad_block_zero.eta_vrf_0);
+        assert_eq!(store.sql_get_eta_v_before_slot(1).unwrap(), eta0);
+        assert_eq!(store.sql_get_prev_hash_before_slot(1).unwrap(), None);
+        assert_eq!(
+            store.sql_get_prev_hash_before_slot(21).unwrap(),
+            Some(Hash::from([1; 32]))
+        );
+
+        // Missing predecessor for block_number > 0 fails on non-empty active chain.
+        assert!(matches!(
+            store.sql_save_block(&[blockstore::tests::header(3, 60, 4, 3)], &genesis),
+            Err(Error::DataIntegrity(msg)) if msg == "Missing predecessor in nonempty active chain"
+        ));
+
+        // Rollback to block 0 orphans block 1 and keeps block 0 active.
+        store.sql_rollback_to(&Point::Specific(0, vec![1; 32])).unwrap();
+        assert_eq!(store.sql_load_blocks().unwrap(), vec![(0, vec![1; 32])]);
+
+        // Saving a replacement block 0 orphans the existing active block 0.
+        let replacement_zero = blockstore::tests::genesis_header(10, 9);
+        store
+            .sql_save_block(std::slice::from_ref(&replacement_zero), &genesis)
+            .unwrap();
+        assert_eq!(store.sql_load_blocks().unwrap(), vec![(10, vec![9; 32])]);
+        assert!(
+            store
+                .sql_find_block_by_hash(&hex::encode([1; 32]))
+                .unwrap()
+                .unwrap()
+                .orphaned
+        );
+        assert_eq!(
+            store.sql_get_eta_v_before_slot(11).unwrap(),
+            generate_rolling_nonce(genesis_hash, &replacement_zero.eta_vrf_0)
+        );
     }
 }

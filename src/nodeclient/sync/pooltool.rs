@@ -1082,7 +1082,7 @@ mod tests {
             fn get_eta_v_before_slot(&mut self, _slot: u64) -> Result<Hash<32>, blockstore::Error> {
                 unreachable!()
             }
-            fn get_prev_hash_before_slot(&mut self, _slot: u64) -> Result<Hash<32>, blockstore::Error> {
+            fn get_prev_hash_before_slot(&mut self, _slot: u64) -> Result<Option<Hash<32>>, blockstore::Error> {
                 unreachable!()
             }
             fn save_slots(
