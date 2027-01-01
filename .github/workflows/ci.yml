@@ -106,7 +106,7 @@ jobs:
           toolchain: ${{ steps.toolchain.outputs.channel }}
 
       - name: Install cargo-deny
-        uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
+        uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
         with:
           tool: cargo-deny@0.22.3
 
@@ -358,7 +358,7 @@ jobs:
 
       - name: Install cross
         if: ${{ matrix.job.use-cross }}
-        uses: taiki-e/install-action@22bcfa50df7492e061fabef284e558f934ac863e # v2.91.9
+        uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
         env:
           CARGO_NET_OFFLINE: "true"
         with:
