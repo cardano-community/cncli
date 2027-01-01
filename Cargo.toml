@@ -17,7 +17,7 @@ pallas-math = { version = "1.7.0", git = "https://github.com/txpipe/pallas", rev
 pallas-network = { version = "1.7.0", git = "https://github.com/txpipe/pallas", rev = "6d82c9146c281712e8b1859412588fca75492ee9" }
 pallas-traverse = { version = "1.7.0", git = "https://github.com/txpipe/pallas", rev = "6d82c9146c281712e8b1859412588fca75492ee9", features = ["dijkstra"] }
 vrf_dalek = { version = "0.1.0", git = "https://github.com/txpipe/vrf", rev = "044b45a1a919ba9d9c2471fc5c4d441f13086676" }
-chrono = "0.4.45"
+chrono = "0.4.46"
 chrono-tz = "0.10"
 hex = "0.4"
 minicbor = { version = "0.26.5", features = ["std", "half", "derive"] }
@@ -27,17 +27,17 @@ redb = "5.0.1"
 redb2 = { package = "redb", version = "=2.6.4" }
 regex = "1.13.2"
 reqwest = { version = "0.13.5", default-features = false, features = ["blocking", "rustls", "json", "gzip", "deflate"] }
-rustls = "0.23.48"
+rustls = "0.23.49"
 webpki-roots = "1.0.12"
-rusqlite = { version = "0.43.0", features = ["bundled", "fallible_uint"] }
+rusqlite = { version = "0.44.0", features = ["bundled", "fallible_uint"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde-aux = "4.5"
 serde_json = { version = "1.0.157", features = ["arbitrary_precision"] }
 dashu-int = "0.4.1"
 clap = { version = "4.6.10", features = ["derive", "env"] }
-rand = "0.10.3"
+rand = "0.10.5"
 rayon = "1.12.0"
-tokio = { version = "1.54.1", features = ["rt", "rt-multi-thread", "net", "io-util", "time", "sync", "macros", "process"] }
+tokio = { version = "1.55.1", features = ["rt", "rt-multi-thread", "net", "io-util", "time", "sync", "macros", "process"] }
 thiserror = "2.0.21"
 tracing = "0.1.44"
 tracing-subscriber = "0.3.23"
@@ -47,8 +47,8 @@ sha2 = "0.9.9"
 zeroize = "1.9.1"
 
 [dev-dependencies]
-rusqlite = { version = "0.43.0", features = ["hooks"] }
-tokio = { version = "1.54.1", features = ["test-util"] }
+rusqlite = { version = "0.44.0", features = ["hooks"] }
+tokio = { version = "1.55.1", features = ["test-util"] }
 
 [[test]]
 name = "leaderlog_verifier"
